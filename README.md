@@ -4,10 +4,11 @@ Agent-safe CLI for **SOPS + `age`** secrets, **1Password (`op`)** sealing, and s
 
 ## Why `seal`
 
-- **Zero secrets in LLM context or argv:** Secrets are read over `stdin`, hidden TTY prompts, or `op read`, scrubbed from memory via `zeroize`, and passed only via `sops --value-stdin` or child process environment injection.
-- **Zero-decryption metadata for agents:** `seal keys` and `seal verify` inspect encrypted SOPS JSON/YAML bundles without requiring an `age` private key.
-- **Idempotent Git diffs:** `seal set` and `seal deliver` decrypt once and skip unchanged values so bundles stay byte-identical when nothing changed.
-- **Strict environment guardrails:** `seal run` strips `SOPS_*`, `AGE_*`, `INFISICAL_*`, and `SEAL_*` from inherited environments, rejects reserved or session/loader/interpreter variable names (`PATH`, `HOME`, `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `XDG_*`, etc.), refuses cross-profile key collisions, and delegates to the host root broker (`/usr/local/sbin/sops-workspace-run`) when running against host broker profiles.
+- **Zero secrets in LLM context or argv:** Secrets and generated `age` private keys are handled exclusively via `stdin`, hidden TTY prompts, or `op`, scrubbed from memory via `zeroize`, and passed only via `sops --value-stdin`, `op item create -`, or child process environment injection.
+- **Zero-decryption metadata for agents:** `seal keys`, `seal diff`, and `seal verify` inspect encrypted SOPS JSON/YAML bundles without requiring an `age` private key.
+- **Native 1Password `age` key loading:** Load decryption keys on the fly via `--age-key-op-ref` or per-path `.seal.toml` rules with a per-invocation zeroized in-memory cache (one `op read` per key ref across multi-bundle commands).
+- **Idempotent Git diffs:** `seal set`, `seal deliver`, and `seal rekey` skip unchanged values and up-to-date bundles so files stay byte-identical when nothing changed.
+- **Strict environment guardrails:** `seal run` strips `SOPS_*`, `AGE_*`, `INFISICAL_*`, `SEAL_*`, and `OP_*` (`OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_SESSION_*`) from inherited environments on both broker and local paths, rejects reserved or session/loader/interpreter variable names (`PATH`, `HOME`, `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `XDG_*`, etc.), refuses cross-profile key collisions, supports least-privilege `--only KEY1,KEY2` filtering, and delegates to the host root broker (`/usr/local/sbin/sops-workspace-run`) when running against host broker profiles.
 
 ## Commands
 
@@ -19,6 +20,9 @@ seal list --bundles --repo /path/to/repo
 # Inspect secret key names only (zero decryption, safe for agents)
 seal keys umami
 seal keys secrets/profiles/app.sops.json --json
+
+# Compare secret key names between two bundles or profiles (zero decryption, non-zero exit on drift)
+seal diff secrets/staging.sops.json secrets/prod.sops.json
 
 # Set or rotate a key from stdin, a file, or hidden TTY prompt (creates bundle if new)
 printf '%s' "$VALUE" | seal set secrets/profiles/app.sops.json API_TOKEN --stdin
@@ -34,21 +38,55 @@ tofu output -json deliveries | seal deliver
 # Remove a key from an existing bundle
 seal unset secrets/profiles/app.sops.json OLD_TOKEN --if-exists
 
-# Verify encryption, sops.mac, and `.sops.yaml` age recipients across all bundles (no decryption)
+# Rekey drifted bundles to match `.sops.yaml` recipients (skips unchanged bundles)
+seal rekey
+seal rekey secrets/staging.sops.json
+
+# Verify encryption, sops.mac, `.sops.yaml` age recipients, and `.seal.toml` parity (no decryption)
 seal verify
 
-# Check local tools (sops, age, op), `.sops.yaml`, and host broker policy
+# Generate a new age X25519 keypair in zeroized RAM and store it directly in 1Password (prints only public key + op_ref)
+seal keygen --op-vault Platform --op-title sops-age-key
+
+# Check local tools (sops, age, op), active age key source, `.sops.yaml`, `.seal.toml`, and broker policy
 seal check
 
 # Execute a command with scoped secrets (delegates to host root broker or decrypts local bundle)
 seal run my-profile -- ./script.sh
 seal run --bundle secrets/profiles/app.sops.json -- ./script.sh
+seal run --bundle secrets/profiles/app.sops.json --only API_TOKEN,DB_URL -- ./script.sh
+
+# Decrypt using an age private key stored in 1Password
+seal --age-key-op-ref "op://Platform/sops-age-key/private key" run --bundle secrets/staging.sops.json -- ./script.sh
 
 # Generate shell completions (bash, zsh, fish, powershell)
 seal completions zsh
 ```
 
 All commands accept `--json` for machine-readable output.
+
+## Optional `.seal.toml`
+
+Repositories may include a non-secret `.seal.toml` at the repository root to map bundle paths to 1Password `age` key references and enforce cross-environment key parity during `seal verify`:
+
+```toml
+parity = [
+  ["secrets/staging.sops.json", "secrets/prod.sops.json"],
+]
+
+[[keys]]
+path_regex = "^secrets/staging\\.sops\\.json$"
+op_ref = "op://platform-staging/sops-age-key/private key"
+```
+
+### `age` Key Resolution Precedence
+
+For any command that decrypts an existing bundle (`set`, `unset`, `import-op`, `deliver`, `rekey`, `run --bundle`):
+
+1. `--age-key-file` / `SEAL_AGE_KEY_FILE` (mutually exclusive with `--age-key-op-ref` on the CLI)
+2. `--age-key-op-ref` / `SEAL_AGE_KEY_OP_REF` (cached `op read` → `SOPS_AGE_KEY`)
+3. First matching `.seal.toml` `[[keys]]` rule for the bundle's repo-relative path (cached `op read` → `SOPS_AGE_KEY`)
+4. Ambient `sops` environment (`SOPS_AGE_KEY_CMD`, `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, or default key path)
 
 ## Installation
 
@@ -63,19 +101,19 @@ curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | 
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.1.0 SEAL_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.3.0 SEAL_INSTALL_DIR=/usr/local/bin sh
 ```
 
 ### 2. Via `mise` (recommended for pinned team & CI setups)
 
 ```sh
-mise use -g github:badmachines/seal@0.1.0
+mise use -g github:badmachines/seal@0.3.0
 ```
 
 ### 3. Via `cargo`
 
 ```sh
-cargo install --git https://github.com/badmachines/seal.git --tag v0.1.0 --locked
+cargo install --git https://github.com/badmachines/seal.git --tag v0.3.0 --locked
 ```
 
 ## Development

@@ -18,9 +18,9 @@ pub enum SealError {
         name: String,
     },
 
-    /// A secret variable uses a reserved tool prefix (`SOPS_`, `AGE_`, `INFISICAL_`, `SEAL_`).
+    /// A secret variable uses a reserved tool prefix (`SOPS_`, `AGE_`, `INFISICAL_`, `SEAL_`, `OP_`).
     #[error(
-        "reserved secret name {name:?}: prefixes SOPS_, AGE_, INFISICAL_, and SEAL_ are forbidden"
+        "reserved secret name {name:?}: prefixes SOPS_, AGE_, INFISICAL_, SEAL_, and OP_ are forbidden"
     )]
     ReservedSecretName {
         /// The offending variable name.
@@ -253,6 +253,33 @@ pub enum SealError {
         /// Pattern string.
         pattern: String,
         /// Regex compilation error description.
+        reason: String,
+    },
+
+    /// An `age` recipient in `.sops.yaml` failed cryptographic validation.
+    #[error("invalid age recipient {recipient:?} in .sops.yaml: {reason}")]
+    InvalidAgeRecipient {
+        /// The offending recipient string (redacted if a private key was supplied).
+        recipient: String,
+        /// Validation failure description.
+        reason: String,
+    },
+
+    /// Optional `.seal.toml` configuration failed to parse or validate.
+    #[error("{context}: {reason}")]
+    Config {
+        /// Human-readable operation context.
+        context: String,
+        /// Sanitized failure details (never raw file snippets).
+        reason: String,
+    },
+
+    /// A 1Password vault or item title argument was invalid.
+    #[error("invalid 1Password {field}: {reason}")]
+    InvalidOpItemTarget {
+        /// Parameter name (`vault` or `title`).
+        field: String,
+        /// Validation failure description.
         reason: String,
     },
 }

@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::age_keys::validate_age_recipient;
 use crate::error::SealError;
 use crate::model::{BundleFormat, ProfileName};
 
@@ -210,7 +211,8 @@ impl SopsConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`SealError::Io`], [`SealError::Yaml`], or [`SealError::Regex`].
+    /// Returns [`SealError::Io`], [`SealError::Yaml`], [`SealError::Regex`],
+    /// or [`SealError::InvalidAgeRecipient`].
     pub fn load(repo_root: &Path) -> Result<Self, SealError> {
         let path = repo_root.join(".sops.yaml");
         let content = fs::read_to_string(&path).map_err(|source| SealError::Io {
@@ -220,11 +222,13 @@ impl SopsConfig {
         Self::parse(&content)
     }
 
-    /// Parses `.sops.yaml` text into compiled creation rules.
+    /// Parses `.sops.yaml` text into compiled creation rules, cryptographically
+    /// validating every declared `age` recipient.
     ///
     /// # Errors
     ///
-    /// Returns [`SealError::Yaml`] or [`SealError::Regex`].
+    /// Returns [`SealError::Yaml`], [`SealError::Regex`], or
+    /// [`SealError::InvalidAgeRecipient`].
     pub fn parse(yaml: &str) -> Result<Self, SealError> {
         let raw: RawSopsConfig = serde_saphyr::from_str(yaml).map_err(|err| {
             let reason = match err.location() {
@@ -254,6 +258,7 @@ impl SopsConfig {
                 for item in age_csv.split(',') {
                     let trimmed = item.trim();
                     if !trimmed.is_empty() {
+                        validate_age_recipient(trimmed)?;
                         recipients.insert(trimmed.to_owned());
                     }
                 }
@@ -262,6 +267,7 @@ impl SopsConfig {
                 for item in group.age {
                     let trimmed = item.trim();
                     if !trimmed.is_empty() {
+                        validate_age_recipient(trimmed)?;
                         recipients.insert(trimmed.to_owned());
                     }
                 }
@@ -427,12 +433,12 @@ pub(crate) fn require_regular_bundle_file(path: &Path) -> Result<(), SealError> 
 }
 
 /// Resolves an explicit bundle path, checking `repo_root` before the current
-/// working directory for relative inputs.
+/// working directory for relative inputs, and returns an absolutized path
+/// (preserving symlinks so downstream checks still reject them).
 ///
 /// # Errors
 ///
-/// Returns [`SealError::BundleNotFound`] when no file or symlink exists at the
-/// resolved location.
+/// Returns [`SealError::BundleNotFound`] or [`SealError::Io`].
 pub fn resolve_bundle_input(candidate: &Path, repo_root: &Path) -> Result<PathBuf, SealError> {
     if candidate.is_absolute() {
         if fs::symlink_metadata(candidate).is_ok() {
@@ -445,10 +451,16 @@ pub fn resolve_bundle_input(candidate: &Path, repo_root: &Path) -> Result<PathBu
 
     let in_repo = repo_root.join(candidate);
     if fs::symlink_metadata(&in_repo).is_ok() {
-        return Ok(in_repo);
+        return std::path::absolute(&in_repo).map_err(|source| SealError::Io {
+            context: format!("resolving bundle path {}", in_repo.display()),
+            source,
+        });
     }
     if fs::symlink_metadata(candidate).is_ok() {
-        return Ok(candidate.to_path_buf());
+        return std::path::absolute(candidate).map_err(|source| SealError::Io {
+            context: format!("resolving bundle path {}", candidate.display()),
+            source,
+        });
     }
 
     Err(SealError::BundleNotFound { path: in_repo })

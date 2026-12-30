@@ -4,20 +4,24 @@ Standalone Rust (Edition 2024) CLI and library for SOPS + `age` secrets, 1Passwo
 
 ## Architecture
 
-- `src/model.rs` — Guarded domain types (`SecretName`, `ProfileName`, `OpReference`, redacted `ZeroizeOnDrop` `SecretValue`, `UnsetMode`, structured output types).
-- `src/error.rs` — Structured `SealError` enum; error messages must never embed secret values.
-- `src/policy.rs` — Canonical `RepoRoot` / `RepoBundlePath` symlink-safe containment, `.sops.yaml` creation rule parser (`age` CSV and `key_groups`), host broker `policy.json` loader, and bundle discovery.
-- `src/sops.rs` — `SopsRunner` trait + `ProcessSops` implementation (`--disable-version-check`, `--config`, stdin-only secret transfer, zeroized buffers, sanitized stderr) and zero-decryption metadata inspector.
-- `src/onepassword.rs` — `OpRunner` trait + `ProcessOp` wrapper around `op read --no-newline` with zeroized buffers and sanitized stderr.
-- `src/ops.rs` — Core sans-IO / mockable operations (`list`, `keys`, `set`, `unset`, `import-op`, `deliver`, `verify`, `doctor`, `merge_local_bundles`) with atomic bundle creation.
-- `src/exec.rs` — Scoped execution (`RunTarget`) via host root broker (`sudo -n`) or local in-memory bundle decryption (`CommandExt::exec` on Unix), stripping reserved secret-broker variables on both paths.
+- `src/age_keys.rs` — Pure-Rust X25519 key generation (`x25519-dalek` + `getrandom` + `bech32`), Bech32 recipient validation (classic X25519, PQ, tagged, and hardware `age` plugins), and zero-allocation secret-marker redaction.
+- `src/process.rs` — Shared subprocess execution (`run_secret_command`), version parsing, and secret-scrubbing stderr sanitization (`sanitize_stderr`) with zeroized buffers.
+- `src/model.rs` — Guarded domain types (`SecretName`, `ProfileName`, `OpReference`, `OpItemSegment`, redacted `ZeroizeOnDrop` `SecretValue`, `UnsetMode`, `RekeyStatus`, structured output types).
+- `src/error.rs` — Structured opaque `SealError` enum; error messages never embed secret values or raw file snippets.
+- `src/policy.rs` — Canonical `RepoRoot` / `RepoBundlePath` symlink-safe containment, `.sops.yaml` creation rule parser (`age` CSV, `key_groups`, YAML anchors) with cryptographic `age` recipient validation, host broker `policy.json` loader, and bundle discovery.
+- `src/config.rs` — Optional `.seal.toml` parser (`[[keys]]` per-path 1Password key rules and `parity` bundle groups) and `AgeKeyResolver` returning `ResolvedAgeKey` with per-invocation zeroized in-memory caching.
+- `src/sops.rs` — `SopsRunner` trait + `ProcessSops` implementation (`--disable-version-check`, `--config`, stdin-only secret transfer, deterministic `ResolvedAgeKey` env isolation stripping conflicting `SOPS_AGE_*` / SSH / `OP_*` vars, `updatekeys`) and zero-decryption metadata inspector.
+- `src/onepassword.rs` — `OpRunner` trait + `ProcessOp` wrapper around `op read --no-newline` and stdin-only `op item create --format json -` (returning canonical ID-based `op://` refs and scrubbing raw response bytes).
+- `src/ops.rs` — Core sans-IO / mockable operations (`list`, `keys`, `diff`, `set`, `unset`, `import-op`, `deliver`, `rekey`, `verify`, `keygen`, `doctor`, `merge_local_bundles`, `filter_secrets`) with atomic bundle creation.
+- `src/exec.rs` — Scoped execution (`RunTarget`) via host root broker (`sudo -n`) or local in-memory bundle decryption (`CommandExt::exec` on Unix) with optional `--only` key allowlisting, stripping reserved secret-broker variables (`SOPS_*`, `AGE_*`, `INFISICAL_*`, `SEAL_*`, `OP_*`) on both paths.
 - `src/cli.rs` & `src/main.rs` — Private `clap` v4 CLI module inside the binary crate (`libseal` stays CLI-free) and stdout/stderr formatting.
 
 ## Security Invariants
 
-- Never pass secret values in process `argv`, never print secret values to stdout/stderr, and never include secrets in error messages or `Debug` impls.
+- Never pass secret values or private keys in process `argv`, never print secret values or private keys to stdout/stderr, and never include secrets in error messages or `Debug` impls.
 - Keep this repository completely free of hostnames, private keys, or organization-specific infrastructure paths.
 - Keep library code (`src/*.rs` excluding `main.rs`) free of direct stdout/stderr printing (`print_stdout` / `print_stderr` lints enforced).
+- Maintain zero `#[allow]` suppressions and zero C/`-sys` crate additions so static `musl` builds stay clean.
 
 ## Checks
 
@@ -25,4 +29,5 @@ Standalone Rust (Edition 2024) CLI and library for SOPS + `age` secrets, 1Passwo
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check
 ```

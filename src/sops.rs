@@ -1,26 +1,28 @@
 //! SOPS process runner and zero-decryption bundle metadata inspection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde_json::Value as JsonValue;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
+use crate::config::ResolvedAgeKey;
 use crate::error::SealError;
 use crate::model::{BundleFormat, DeserializedSecret, SecretName, SecretValue};
 use crate::policy::require_regular_bundle_file;
+use crate::process::{parse_version_line, run_secret_command};
+
+#[doc(inline)]
+pub use crate::process::sanitize_stderr;
 
 /// Prefix marking a SOPS-encrypted scalar value.
 const SOPS_ENC_PREFIX: &str = "ENC[";
 
-/// Maximum characters preserved from external tool stderr excerpts.
-const MAX_STDERR_EXCERPT_CHARS: usize = 400;
-
-/// Ambient SOPS recipient-override variables stripped during `encrypt_new` so
-/// `.sops.yaml` creation rules remain the sole authority.
+/// Ambient SOPS recipient-override variables stripped during `encrypt_new` and
+/// `update_keys` so `.sops.yaml` creation rules remain the sole authority.
 const SOPS_RECIPIENT_OVERRIDE_VARS: &[&str] = &[
     "SOPS_AGE_RECIPIENTS",
     "SOPS_KMS_ARN",
@@ -30,6 +32,22 @@ const SOPS_RECIPIENT_OVERRIDE_VARS: &[&str] = &[
     "SOPS_VAULT_URIS",
     "SOPS_HUAWEICLOUD_KMS_IDS",
 ];
+
+/// Ambient SOPS SSH-key variables stripped whenever an explicit `age` key
+/// (`File` or `Inline`) is supplied so SOPS does not additively invoke SSH keys.
+const SOPS_SSH_KEY_VARS: &[&str] = &[
+    "SOPS_AGE_SSH_PRIVATE_KEY_FILE",
+    "SOPS_AGE_SSH_PRIVATE_KEY_CMD",
+];
+
+/// Whether to strip ambient SOPS recipient-override environment variables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecipientEnv {
+    /// Inherit recipient-related environment variables.
+    Inherit,
+    /// Strip `SOPS_*` recipient-override variables so `.sops.yaml` rules win.
+    StripOverrides,
+}
 
 /// Unencrypted structural metadata extracted from a SOPS bundle without
 /// decrypting any secret values.
@@ -142,32 +160,6 @@ pub fn inspect_bundle_metadata(path: &Path) -> Result<BundleMetadata, SealError>
     })
 }
 
-/// Sanitizes and caps external command stderr output so diagnostics stay
-/// concise and control-character-free.
-#[must_use]
-pub fn sanitize_stderr(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let lines: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(4)
-        .map(|line| {
-            line.chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect::<String>()
-        })
-        .collect();
-    let joined = lines.join(" | ");
-    if joined.chars().count() > MAX_STDERR_EXCERPT_CHARS {
-        let mut truncated: String = joined.chars().take(MAX_STDERR_EXCERPT_CHARS).collect();
-        truncated.push_str("...");
-        truncated
-    } else {
-        joined
-    }
-}
-
 /// Trait abstracting `sops` subprocess invocations for testability.
 pub trait SopsRunner {
     /// Decrypts a SOPS bundle to a flat key/value map in memory.
@@ -179,6 +171,7 @@ pub trait SopsRunner {
         &self,
         bundle: &Path,
         format: BundleFormat,
+        age_key: &ResolvedAgeKey,
     ) -> Result<BTreeMap<String, SecretValue>, SealError>;
 
     /// Encrypts a brand-new bundle using `.sops.yaml` rules from `repo_root`,
@@ -207,6 +200,7 @@ pub trait SopsRunner {
         format: BundleFormat,
         key: &SecretName,
         value: &SecretValue,
+        age_key: &ResolvedAgeKey,
     ) -> Result<(), SealError>;
 
     /// Removes a key from an existing bundle using `sops unset`.
@@ -219,6 +213,20 @@ pub trait SopsRunner {
         repo_root: &Path,
         rel_path: &str,
         key: &SecretName,
+        age_key: &ResolvedAgeKey,
+    ) -> Result<(), SealError>;
+
+    /// Re-encrypts data keys in `rel_path` to match `.sops.yaml` creation rules
+    /// using `sops --config <repo/.sops.yaml> updatekeys -y -- <rel_path>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError`] if `sops updatekeys` fails.
+    fn update_keys(
+        &self,
+        repo_root: &Path,
+        rel_path: &str,
+        age_key: &ResolvedAgeKey,
     ) -> Result<(), SealError>;
 
     /// Returns the first non-empty line of `sops --version`.
@@ -233,17 +241,13 @@ pub trait SopsRunner {
 #[derive(Debug, Clone)]
 pub struct ProcessSops {
     binary: PathBuf,
-    age_key_file: Option<PathBuf>,
 }
 
 impl ProcessSops {
     /// Creates a new runner invoking `binary` (e.g. `sops` or `/usr/local/bin/sops`).
     #[must_use]
-    pub fn new(binary: PathBuf, age_key_file: Option<PathBuf>) -> Self {
-        Self {
-            binary,
-            age_key_file,
-        }
+    pub fn new(binary: PathBuf) -> Self {
+        Self { binary }
     }
 
     fn run_command(
@@ -251,71 +255,53 @@ impl ProcessSops {
         cwd: Option<&Path>,
         args: &[&str],
         stdin_bytes: Option<&[u8]>,
-        strip_recipient_overrides: bool,
+        recipient_env: RecipientEnv,
+        age_key: &ResolvedAgeKey,
     ) -> Result<Zeroizing<Vec<u8>>, SealError> {
         let mut cmd = Command::new(&self.binary);
-        cmd.arg("--disable-version-check")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.arg("--disable-version-check").args(args);
 
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        if strip_recipient_overrides {
+        if recipient_env == RecipientEnv::StripOverrides {
             for var in SOPS_RECIPIENT_OVERRIDE_VARS {
                 cmd.env_remove(var);
             }
         }
-        if let Some(key_file) = self.age_key_file.as_deref() {
-            cmd.env("SOPS_AGE_KEY_FILE", key_file);
+        apply_age_key_env(&mut cmd, age_key);
+
+        let label = self.binary.display().to_string();
+        run_secret_command(&mut cmd, &label, stdin_bytes)
+    }
+}
+
+fn apply_age_key_env(cmd: &mut Command, age_key: &ResolvedAgeKey) {
+    match age_key {
+        ResolvedAgeKey::Ambient => {}
+        ResolvedAgeKey::File(path) => {
+            cmd.env_remove("SOPS_AGE_KEY");
+            cmd.env_remove("SOPS_AGE_KEY_CMD");
+            strip_ssh_and_op_env(cmd);
+            cmd.env("SOPS_AGE_KEY_FILE", path);
         }
-        if stdin_bytes.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
+        ResolvedAgeKey::Inline(key) => {
+            cmd.env_remove("SOPS_AGE_KEY_FILE");
+            cmd.env_remove("SOPS_AGE_KEY_CMD");
+            strip_ssh_and_op_env(cmd);
+            cmd.env("SOPS_AGE_KEY", key.expose());
         }
+    }
+}
 
-        let mut child = cmd.spawn().map_err(|source| SealError::Io {
-            context: format!("spawning {}", self.binary.display()),
-            source,
-        })?;
-
-        let mut write_err: Option<io::Error> = None;
-        if let Some(bytes) = stdin_bytes
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            if let Err(err) = stdin.write_all(bytes) {
-                write_err = Some(err);
-            }
-            drop(stdin);
+fn strip_ssh_and_op_env(cmd: &mut Command) {
+    for var in SOPS_SSH_KEY_VARS {
+        cmd.env_remove(var);
+    }
+    for (key, _) in env::vars_os() {
+        if key.to_string_lossy().starts_with("OP_") {
+            cmd.env_remove(&key);
         }
-
-        let output = child.wait_with_output().map_err(|source| SealError::Io {
-            context: format!("waiting on {}", self.binary.display()),
-            source,
-        })?;
-
-        if !output.status.success() {
-            let mut stdout_to_scrub = output.stdout;
-            stdout_to_scrub.zeroize();
-            return Err(SealError::ExternalCommandFailed {
-                program: self.binary.display().to_string(),
-                status: output.status.code(),
-                stderr: sanitize_stderr(&output.stderr),
-            });
-        }
-
-        if let Some(source) = write_err {
-            let mut stdout_to_scrub = output.stdout;
-            stdout_to_scrub.zeroize();
-            return Err(SealError::Io {
-                context: format!("writing stdin to {}", self.binary.display()),
-                source,
-            });
-        }
-
-        Ok(Zeroizing::new(output.stdout))
     }
 }
 
@@ -324,6 +310,7 @@ impl SopsRunner for ProcessSops {
         &self,
         bundle: &Path,
         format: BundleFormat,
+        age_key: &ResolvedAgeKey,
     ) -> Result<BTreeMap<String, SecretValue>, SealError> {
         let path_str = bundle.to_string_lossy();
         let stdout_bytes = self.run_command(
@@ -338,7 +325,8 @@ impl SopsRunner for ProcessSops {
                 &path_str,
             ],
             None,
-            false,
+            RecipientEnv::Inherit,
+            age_key,
         )?;
 
         let parsed: BTreeMap<String, DeserializedSecret> = serde_json::from_slice(&stdout_bytes)
@@ -393,7 +381,8 @@ impl SopsRunner for ProcessSops {
                 rel_path,
             ],
             Some(&payload),
-            true,
+            RecipientEnv::StripOverrides,
+            &ResolvedAgeKey::Ambient,
         )?;
 
         String::from_utf8(std::mem::take(&mut *encrypted_bytes))
@@ -410,6 +399,7 @@ impl SopsRunner for ProcessSops {
         format: BundleFormat,
         key: &SecretName,
         value: &SecretValue,
+        age_key: &ResolvedAgeKey,
     ) -> Result<(), SealError> {
         let json_val =
             Zeroizing::new(
@@ -433,7 +423,8 @@ impl SopsRunner for ProcessSops {
                 &key_expr,
             ],
             Some(&json_val),
-            false,
+            RecipientEnv::Inherit,
+            age_key,
         )?;
         Ok(())
     }
@@ -443,28 +434,46 @@ impl SopsRunner for ProcessSops {
         repo_root: &Path,
         rel_path: &str,
         key: &SecretName,
+        age_key: &ResolvedAgeKey,
     ) -> Result<(), SealError> {
         let key_expr = format!("[\"{}\"]", key.as_str());
         let _ = self.run_command(
             Some(repo_root),
             &["unset", "--", rel_path, &key_expr],
             None,
-            false,
+            RecipientEnv::Inherit,
+            age_key,
+        )?;
+        Ok(())
+    }
+
+    fn update_keys(
+        &self,
+        repo_root: &Path,
+        rel_path: &str,
+        age_key: &ResolvedAgeKey,
+    ) -> Result<(), SealError> {
+        let config_path = repo_root.join(".sops.yaml");
+        let config_str = config_path.to_string_lossy();
+        let _ = self.run_command(
+            Some(repo_root),
+            &["--config", &config_str, "updatekeys", "-y", "--", rel_path],
+            None,
+            RecipientEnv::StripOverrides,
+            age_key,
         )?;
         Ok(())
     }
 
     fn version(&self) -> Result<String, SealError> {
-        let stdout_bytes = self.run_command(None, &["--version"], None, false)?;
-        let text = String::from_utf8_lossy(&stdout_bytes);
-        let line = text.lines().next().unwrap_or_default().trim();
-        if line.is_empty() {
-            return Err(SealError::ExternalCommandFailed {
-                program: self.binary.display().to_string(),
-                status: Some(0),
-                stderr: "sops --version produced empty output".to_owned(),
-            });
-        }
-        Ok(line.to_owned())
+        let stdout_bytes = self.run_command(
+            None,
+            &["--version"],
+            None,
+            RecipientEnv::Inherit,
+            &ResolvedAgeKey::Ambient,
+        )?;
+        let label = self.binary.display().to_string();
+        parse_version_line(&stdout_bytes, &label, "sops")
     }
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 
-use seal::model::{OpReference, SecretName};
+use seal::model::{OpItemSegment, OpReference, SecretName};
 use seal::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH};
 
 /// Agent-safe CLI for SOPS + age secrets, 1Password sealing, and scoped runtime injection.
@@ -50,6 +50,15 @@ pub struct Cli {
     #[arg(long, global = true, env = "SEAL_AGE_KEY_FILE")]
     pub age_key_file: Option<PathBuf>,
 
+    /// Optional explicit 1Password `op://` reference for the `age` private key.
+    #[arg(
+        long,
+        global = true,
+        env = "SEAL_AGE_KEY_OP_REF",
+        conflicts_with = "age_key_file"
+    )]
+    pub age_key_op_ref: Option<OpReference>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Commands,
@@ -69,6 +78,15 @@ pub enum Commands {
     Keys {
         /// Bundle file path (resolved against `--repo` first) or host broker profile name.
         target: String,
+    },
+
+    /// Compare secret key names between two bundles or profiles without decrypting.
+    Diff {
+        /// Left bundle file path or host broker profile name.
+        left: String,
+
+        /// Right bundle file path or host broker profile name.
+        right: String,
     },
 
     /// Encrypt and write a secret key from stdin, a file, or an interactive hidden prompt.
@@ -120,13 +138,30 @@ pub enum Commands {
     /// Deliver `{ "bundle": { "KEY": "value" } }` JSON from stdin into SOPS bundles.
     Deliver,
 
-    /// Verify SOPS bundle structure, encryption, MAC, and `.sops.yaml` recipients without decrypting.
-    Verify {
-        /// Optional explicit bundle paths (verifies all bundles under `--repo` when omitted).
+    /// Re-encrypt SOPS bundle data keys when recipients drift from `.sops.yaml`.
+    Rekey {
+        /// Optional explicit bundle paths (rekeys all drifted bundles under `--repo` when omitted).
         paths: Vec<PathBuf>,
     },
 
-    /// Check local tooling (`sops`, `age`, `op`), `.sops.yaml`, and host broker policy.
+    /// Verify SOPS bundle structure, encryption, MAC, recipients, and parity without decrypting.
+    Verify {
+        /// Optional explicit bundle paths (verifies all bundles and `.seal.toml` parity when omitted).
+        paths: Vec<PathBuf>,
+    },
+
+    /// Generate a new `age` keypair in zeroized RAM and store it directly in 1Password.
+    Keygen {
+        /// 1Password vault name or ID.
+        #[arg(long = "op-vault", value_name = "VAULT")]
+        op_vault: OpItemSegment,
+
+        /// 1Password item title.
+        #[arg(long = "op-title", value_name = "TITLE")]
+        op_title: OpItemSegment,
+    },
+
+    /// Check local tooling (`sops`, `age`, `op`), active key source, `.sops.yaml`, `.seal.toml`, and broker policy.
     Check,
 
     /// Execute a command with scoped secrets injected into its environment.
@@ -142,6 +177,15 @@ pub enum Commands {
         /// Decrypt local SOPS bundle(s) directly (relative paths resolve against `--repo` first).
         #[arg(long = "bundle", value_name = "PATH")]
         bundles: Vec<PathBuf>,
+
+        /// Restrict injected secrets to a comma-separated allowlist of keys (local `--bundle` mode only).
+        #[arg(
+            long = "only",
+            value_name = "KEYS",
+            value_delimiter = ',',
+            conflicts_with = "profiles"
+        )]
+        only: Vec<SecretName>,
 
         /// Command and arguments to execute after `--`.
         #[arg(last = true, required = true)]

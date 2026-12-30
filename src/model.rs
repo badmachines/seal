@@ -7,10 +7,11 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::age_keys::contains_secret_marker;
 use crate::error::SealError;
 
 /// Environment variable prefixes reserved for secret-management tooling.
-pub const RESERVED_PREFIXES: &[&str] = &["SOPS_", "AGE_", "INFISICAL_", "SEAL_"];
+pub const RESERVED_PREFIXES: &[&str] = &["SOPS_", "AGE_", "INFISICAL_", "SEAL_", "OP_"];
 
 /// Exact environment variable names owned by the interactive shell/session or
 /// runtime dynamic loaders/interpreters.
@@ -181,24 +182,27 @@ pub struct OpReference(String);
 impl OpReference {
     /// Parses and validates a 1Password `op://` URI.
     ///
+    /// Invalid values that do not begin with `op://` or that contain control
+    /// characters or private-key markers are redacted in the returned error.
+    ///
     /// # Errors
     ///
     /// Returns [`SealError::InvalidOpRef`] if the reference is malformed.
     pub fn parse(raw: &str) -> Result<Self, SealError> {
         let Some(rest) = raw.strip_prefix("op://") else {
             return Err(SealError::InvalidOpRef {
-                reference: raw.to_owned(),
+                reference: redact_op_ref_for_error(raw),
             });
         };
-        if raw.chars().any(char::is_control) {
+        if raw.chars().any(char::is_control) || contains_secret_marker(raw) {
             return Err(SealError::InvalidOpRef {
-                reference: raw.to_owned(),
+                reference: redact_op_ref_for_error(raw),
             });
         }
         let segments: Vec<&str> = rest.split('/').collect();
         if segments.len() < 3 || segments.iter().any(|segment| segment.trim().is_empty()) {
             return Err(SealError::InvalidOpRef {
-                reference: raw.to_owned(),
+                reference: redact_op_ref_for_error(raw),
             });
         }
         Ok(Self(raw.to_owned()))
@@ -211,6 +215,18 @@ impl OpReference {
     }
 }
 
+fn redact_op_ref_for_error(raw: &str) -> String {
+    let is_safe = raw.starts_with("op://")
+        && raw.len() <= 256
+        && !raw.chars().any(char::is_control)
+        && !contains_secret_marker(raw);
+    if is_safe {
+        raw.to_owned()
+    } else {
+        "[REDACTED]".to_owned()
+    }
+}
+
 impl FromStr for OpReference {
     type Err = SealError;
 
@@ -220,6 +236,68 @@ impl FromStr for OpReference {
 }
 
 impl fmt::Display for OpReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A validated 1Password vault name/ID or item title argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpItemSegment(String);
+
+impl OpItemSegment {
+    /// Parses and validates a 1Password vault or item title segment.
+    ///
+    /// Rejects empty/whitespace-only values, leading/trailing whitespace, `/`,
+    /// and control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::InvalidOpItemTarget`] when invalid.
+    pub fn parse(raw: &str) -> Result<Self, SealError> {
+        if raw.trim().is_empty() {
+            return Err(SealError::InvalidOpItemTarget {
+                field: "segment".to_owned(),
+                reason: "must not be empty".to_owned(),
+            });
+        }
+        if raw != raw.trim() {
+            return Err(SealError::InvalidOpItemTarget {
+                field: "segment".to_owned(),
+                reason: "must not have leading or trailing whitespace".to_owned(),
+            });
+        }
+        if raw.contains('/') {
+            return Err(SealError::InvalidOpItemTarget {
+                field: "segment".to_owned(),
+                reason: "must not contain '/'".to_owned(),
+            });
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(SealError::InvalidOpItemTarget {
+                field: "segment".to_owned(),
+                reason: "must not contain control characters".to_owned(),
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the validated segment as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for OpItemSegment {
+    type Err = SealError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for OpItemSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -426,6 +504,64 @@ pub struct UnsetOutcome {
     pub removed: bool,
 }
 
+/// Outcome of rekeying a single SOPS bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RekeyStatus {
+    /// Bundle recipients were updated to match `.sops.yaml`.
+    Rekeyed,
+    /// Bundle recipients already matched `.sops.yaml`; file left untouched.
+    Unchanged,
+}
+
+impl fmt::Display for RekeyStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rekeyed => f.write_str("rekeyed"),
+            Self::Unchanged => f.write_str("unchanged"),
+        }
+    }
+}
+
+/// Outcome of `seal rekey` for a single SOPS bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RekeyOutcome {
+    /// Repository-relative bundle path.
+    pub bundle: String,
+    /// Whether the bundle was rekeyed or already matched `.sops.yaml`.
+    pub status: RekeyStatus,
+    /// Number of expected `age` recipients from `.sops.yaml`.
+    pub recipient_count: usize,
+}
+
+/// Key-name diff between two SOPS bundles or broker profiles (zero decryption).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BundleDiff {
+    /// Left target label.
+    pub left: String,
+    /// Resolved left bundle path.
+    pub left_path: PathBuf,
+    /// Right target label.
+    pub right: String,
+    /// Resolved right bundle path.
+    pub right_path: PathBuf,
+    /// Whether both targets define the exact same set of key names.
+    pub in_sync: bool,
+    /// Sorted keys present only in the left target.
+    pub only_in_left: Vec<String>,
+    /// Sorted keys present only in the right target.
+    pub only_in_right: Vec<String>,
+}
+
+/// Result of `seal keygen` (never contains the private key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeygenOutcome {
+    /// Generated `age1...` public recipient key.
+    pub public_key: String,
+    /// 1Password secret reference for the stored private key.
+    pub op_ref: OpReference,
+}
+
 /// Verification result for one SOPS bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BundleCheck {
@@ -441,10 +577,21 @@ pub struct BundleCheck {
     pub errors: Vec<String>,
 }
 
+/// Key-parity verification result for one `parity` group declared in `.seal.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ParityCheck {
+    /// Bundle paths declared in the parity group.
+    pub bundles: Vec<String>,
+    /// Whether every bundle in the group defines the exact same key names.
+    pub ok: bool,
+    /// Missing-key or inspection failures found in this parity group.
+    pub errors: Vec<String>,
+}
+
 /// Aggregated report for `seal verify`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyReport {
-    /// Overall pass/fail status.
+    /// Overall pass/fail status (bundles and parity groups).
     pub ok: bool,
     /// Total bundles inspected.
     pub checked: usize,
@@ -452,6 +599,9 @@ pub struct VerifyReport {
     pub failed: usize,
     /// Per-bundle check results.
     pub bundles: Vec<BundleCheck>,
+    /// Parity group check results from `.seal.toml` when running repo-wide verify.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parity: Vec<ParityCheck>,
 }
 
 /// Availability status of an external CLI tool checked by `seal check`.
@@ -465,6 +615,46 @@ pub struct ToolStatus {
     pub version: Option<String>,
 }
 
+/// Status of `.sops.yaml` in the repository root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SopsConfigStatus {
+    /// Whether `.sops.yaml` exists and parses cleanly in the repo root.
+    pub ok: bool,
+    /// Number of creation rules in `.sops.yaml` when present.
+    pub creation_rules: usize,
+    /// Error summary when `.sops.yaml` could not be loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Status of the optional `.seal.toml` repository configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SealConfigStatus {
+    /// Whether `.seal.toml` exists in the repository root.
+    pub present: bool,
+    /// Whether `.seal.toml` parsed and validated cleanly (`true` when absent).
+    pub ok: bool,
+    /// Number of `[[keys]]` rules declared in `.seal.toml`.
+    pub key_rules: usize,
+    /// Number of `parity` groups declared in `.seal.toml`.
+    pub parity_groups: usize,
+    /// Error summary when `.seal.toml` exists but failed to load or validate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Status of the host broker `policy.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrokerPolicyStatus {
+    /// Whether the host broker policy exists and parses cleanly.
+    pub ok: bool,
+    /// Number of declared broker profiles when present.
+    pub profiles: usize,
+    /// Error summary when broker policy could not be loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Diagnostic report for `seal check`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
@@ -472,18 +662,14 @@ pub struct DoctorReport {
     pub ok: bool,
     /// Individual tool statuses.
     pub tools: Vec<ToolStatus>,
-    /// Whether `.sops.yaml` exists and parses cleanly in the repo root.
-    pub sops_config_ok: bool,
-    /// Number of creation rules in `.sops.yaml` when present.
-    pub creation_rules: usize,
-    /// Error summary when `.sops.yaml` could not be loaded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sops_config_error: Option<String>,
-    /// Whether the host broker policy exists and parses cleanly.
-    pub broker_policy_ok: bool,
-    /// Number of declared broker profiles when present.
-    pub broker_profiles: usize,
-    /// Error summary when broker policy could not be loaded.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub broker_policy_error: Option<String>,
+    /// Label describing which `age` key source is active (never key values).
+    pub age_key_source: String,
+    /// Whether `OP_SERVICE_ACCOUNT_TOKEN` is set in the environment.
+    pub op_service_account_token_set: bool,
+    /// Status of `.sops.yaml` in the repository root.
+    pub sops_config: SopsConfigStatus,
+    /// Status of the optional `.seal.toml` repository configuration.
+    pub seal_config: SealConfigStatus,
+    /// Status of the host broker `policy.json`.
+    pub broker_policy: BrokerPolicyStatus,
 }

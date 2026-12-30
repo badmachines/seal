@@ -1,6 +1,7 @@
 //! Core secret operations for `seal` with injected `sops` and `op` runners.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,11 +10,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeroize::Zeroizing;
 
+use crate::age_keys::generate_x25519_keypair;
+use crate::config::{AgeKeyResolver, SealConfig};
 use crate::error::SealError;
 use crate::model::{
-    BundleCheck, BundleFormat, BundleKeys, BundleSummary, DeserializedSecret, DoctorReport,
-    OpReference, ProfileEntry, ProfileName, SecretName, SecretValue, ToolStatus, UnsetMode,
-    UnsetOutcome, VerifyReport, WriteOutcome, WriteStatus,
+    BrokerPolicyStatus, BundleCheck, BundleDiff, BundleFormat, BundleKeys, BundleSummary,
+    DeserializedSecret, DoctorReport, KeygenOutcome, OpItemSegment, OpReference, ParityCheck,
+    ProfileEntry, ProfileName, RekeyOutcome, RekeyStatus, SealConfigStatus, SecretName,
+    SecretValue, SopsConfigStatus, ToolStatus, UnsetMode, UnsetOutcome, VerifyReport, WriteOutcome,
+    WriteStatus,
 };
 use crate::onepassword::OpRunner;
 use crate::policy::{
@@ -23,6 +28,18 @@ use crate::policy::{
 use crate::sops::{SopsRunner, inspect_bundle_metadata};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct BundleDelivery {
+    abs: PathBuf,
+    format: BundleFormat,
+    entries: BTreeMap<SecretName, SecretValue>,
+}
+
+struct PlannedRekey {
+    rel: String,
+    recipient_count: usize,
+    needs_update: bool,
+}
 
 /// Lists host broker profiles from `policy_path`.
 ///
@@ -96,6 +113,45 @@ pub fn inspect_keys(
     })
 }
 
+/// Compares secret key names between two bundles or broker profiles without
+/// decrypting either file.
+///
+/// # Errors
+///
+/// Returns [`SealError`] if either target cannot be resolved or parsed.
+pub fn diff_keys(
+    left: &str,
+    right: &str,
+    repo_root: &Path,
+    policy_path: &Path,
+) -> Result<BundleDiff, SealError> {
+    let left_keys = inspect_keys(left, repo_root, policy_path)?;
+    let right_keys = inspect_keys(right, repo_root, policy_path)?;
+
+    let left_set: BTreeSet<&str> = left_keys.keys.iter().map(String::as_str).collect();
+    let right_set: BTreeSet<&str> = right_keys.keys.iter().map(String::as_str).collect();
+
+    let only_in_left: Vec<String> = left_set
+        .difference(&right_set)
+        .map(|k| (*k).to_owned())
+        .collect();
+    let only_in_right: Vec<String> = right_set
+        .difference(&left_set)
+        .map(|k| (*k).to_owned())
+        .collect();
+    let in_sync = only_in_left.is_empty() && only_in_right.is_empty();
+
+    Ok(BundleDiff {
+        left: left_keys.target,
+        left_path: left_keys.path,
+        right: right_keys.target,
+        right_path: right_keys.path,
+        in_sync,
+        only_in_left,
+        only_in_right,
+    })
+}
+
 fn resolve_profile_bundle_path(
     profile: &str,
     repo_root: &Path,
@@ -133,6 +189,21 @@ fn resolve_profile_bundle_path(
         repo_path: repo_candidate,
         deployed_path: deployed,
     })
+}
+
+fn resolve_repo_targets(
+    repo: &RepoRoot,
+    explicit_paths: &[PathBuf],
+) -> Result<Vec<RepoBundlePath>, SealError> {
+    if explicit_paths.is_empty() {
+        repo.discover_bundles()
+    } else {
+        let mut resolved = Vec::with_capacity(explicit_paths.len());
+        for path in explicit_paths {
+            resolved.push(repo.resolve_bundle_path(path)?);
+        }
+        Ok(resolved)
+    }
 }
 
 /// Whether a prepared `set` target already exists on disk or will be created.
@@ -233,22 +304,24 @@ pub fn prepare_set_target(repo_root: &Path, bundle: &Path) -> Result<PreparedSet
 /// Returns [`SealError`] on validation, `.sops.yaml`, filesystem, or `sops` failure.
 pub fn set_secret(
     sops: &dyn SopsRunner,
+    keys: &AgeKeyResolver<'_>,
     repo_root: &Path,
     bundle: &Path,
     key: &SecretName,
     value: &SecretValue,
 ) -> Result<WriteOutcome, SealError> {
     let target = prepare_set_target(repo_root, bundle)?;
-    set_secret_prepared(sops, &target, key, value)
+    set_secret_prepared(sops, keys, &target, key, value)
 }
 
 /// Writes or updates a single key using an already-validated [`PreparedSetTarget`].
 ///
 /// # Errors
 ///
-/// Returns [`SealError`] on filesystem or `sops` failure.
+/// Returns [`SealError`] on filesystem, `op`, or `sops` failure.
 pub fn set_secret_prepared(
     sops: &dyn SopsRunner,
+    keys: &AgeKeyResolver<'_>,
     target: &PreparedSetTarget,
     key: &SecretName,
     value: &SecretValue,
@@ -270,7 +343,8 @@ pub fn set_secret_prepared(
         });
     }
 
-    let current = sops.decrypt_map(&target.bundle.abs, target.format)?;
+    let age_key = keys.resolve(Some(&target.bundle.rel))?;
+    let current = sops.decrypt_map(&target.bundle.abs, target.format, &age_key)?;
     if current
         .get(key.as_str())
         .is_some_and(|existing| existing == value)
@@ -288,6 +362,7 @@ pub fn set_secret_prepared(
         target.format,
         key,
         value,
+        &age_key,
     )?;
     Ok(WriteOutcome {
         bundle: target.bundle.rel.clone(),
@@ -304,6 +379,7 @@ pub fn set_secret_prepared(
 /// [`UnsetMode::RequirePresent`].
 pub fn unset_secret(
     sops: &dyn SopsRunner,
+    keys: &AgeKeyResolver<'_>,
     repo_root: &Path,
     bundle: &Path,
     key: &SecretName,
@@ -331,7 +407,8 @@ pub fn unset_secret(
         };
     }
 
-    sops.unset_key(repo.as_path(), &resolved.rel, key)?;
+    let age_key = keys.resolve(Some(&resolved.rel))?;
+    sops.unset_key(repo.as_path(), &resolved.rel, key, &age_key)?;
     Ok(UnsetOutcome {
         bundle: resolved.rel,
         key: key.to_string(),
@@ -347,6 +424,7 @@ pub fn unset_secret(
 pub fn import_from_op(
     sops: &dyn SopsRunner,
     op: &dyn OpRunner,
+    keys: &AgeKeyResolver<'_>,
     repo_root: &Path,
     bundle: &Path,
     key: &SecretName,
@@ -354,7 +432,7 @@ pub fn import_from_op(
 ) -> Result<WriteOutcome, SealError> {
     let target = prepare_set_target(repo_root, bundle)?;
     let secret = op.read_secret(reference)?;
-    set_secret_prepared(sops, &target, key, &secret)
+    set_secret_prepared(sops, keys, &target, key, &secret)
 }
 
 /// Reads a JSON deliveries document `{ "bundle": { "KEY": "value" } }` from
@@ -368,6 +446,7 @@ pub fn import_from_op(
 /// Returns [`SealError::InvalidDeliveries`] on schema violations or any SOPS error.
 pub fn deliver_from_reader<R: Read>(
     sops: &dyn SopsRunner,
+    keys: &AgeKeyResolver<'_>,
     repo_root: &Path,
     mut reader: R,
 ) -> Result<Vec<WriteOutcome>, SealError> {
@@ -396,8 +475,7 @@ pub fn deliver_from_reader<R: Read>(
         });
     }
 
-    let mut plan: BTreeMap<String, (PathBuf, BundleFormat, BTreeMap<SecretName, SecretValue>)> =
-        BTreeMap::new();
+    let mut plan: BTreeMap<String, BundleDelivery> = BTreeMap::new();
 
     for (bundle_str, kv_obj) in parsed {
         let resolved = repo.resolve_bundle_path(Path::new(&bundle_str))?;
@@ -417,19 +495,27 @@ pub fn deliver_from_reader<R: Read>(
             });
         }
 
-        let mut kv_map = BTreeMap::new();
+        let mut entries = BTreeMap::new();
         for (key_str, raw_secret) in kv_obj {
             let key = SecretName::parse(&key_str)?;
             let secret = raw_secret.into_secret_value()?;
-            kv_map.insert(key, secret);
+            entries.insert(key, secret);
         }
-        plan.insert(resolved.rel, (resolved.abs, format, kv_map));
+        plan.insert(
+            resolved.rel,
+            BundleDelivery {
+                abs: resolved.abs,
+                format,
+                entries,
+            },
+        );
     }
 
     let mut outcomes = Vec::new();
-    for (rel_path, (abs_path, format, kv_map)) in plan {
-        let existing = sops.decrypt_map(&abs_path, format)?;
-        for (key, value) in kv_map {
+    for (rel_path, delivery) in plan {
+        let age_key = keys.resolve(Some(&rel_path))?;
+        let existing = sops.decrypt_map(&delivery.abs, delivery.format, &age_key)?;
+        for (key, value) in delivery.entries {
             if existing
                 .get(key.as_str())
                 .is_some_and(|held| held == &value)
@@ -440,7 +526,14 @@ pub fn deliver_from_reader<R: Read>(
                     status: WriteStatus::Unchanged,
                 });
             } else {
-                sops.set_key(repo.as_path(), &rel_path, format, &key, &value)?;
+                sops.set_key(
+                    repo.as_path(),
+                    &rel_path,
+                    delivery.format,
+                    &key,
+                    &value,
+                    &age_key,
+                )?;
                 outcomes.push(WriteOutcome {
                     bundle: rel_path.clone(),
                     key: key.to_string(),
@@ -453,30 +546,118 @@ pub fn deliver_from_reader<R: Read>(
     Ok(outcomes)
 }
 
-/// Verifies SOPS bundles against `.sops.yaml` creation rules and secret-name
-/// invariants without decrypting.
+/// Rekeys SOPS bundles whose `age` recipients have drifted from `.sops.yaml`.
+///
+/// Deduplicates targets, validates every creation rule and bundle metadata
+/// upfront before mutating any file, and leaves bundles whose recipients
+/// already match `.sops.yaml` byte-identical.
 ///
 /// # Errors
 ///
-/// Returns [`SealError`] if `repo_root` or `.sops.yaml` cannot be loaded or
-/// directory traversal fails.
+/// Returns [`SealError`] if `.sops.yaml` cannot be loaded, a bundle lacks a
+/// valid creation rule, metadata inspection fails, or `sops updatekeys` fails.
+pub fn rekey_bundles(
+    sops: &dyn SopsRunner,
+    keys: &AgeKeyResolver<'_>,
+    repo_root: &Path,
+    explicit_paths: &[PathBuf],
+) -> Result<Vec<RekeyOutcome>, SealError> {
+    let repo = RepoRoot::open(repo_root)?;
+    let config = SopsConfig::load(repo.as_path())?;
+    let raw_targets = resolve_repo_targets(&repo, explicit_paths)?;
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut plan: Vec<PlannedRekey> = Vec::with_capacity(raw_targets.len());
+
+    // Planning pass: validate all targets and inspect metadata before mutating any bundle.
+    for target in raw_targets {
+        if !seen.insert(target.rel.clone()) {
+            continue;
+        }
+        let Some(expected) = config.expected_recipients(&target.rel) else {
+            return Err(SealError::NoMatchingCreationRule {
+                path: PathBuf::from(&target.rel),
+            });
+        };
+        if expected.is_empty() {
+            return Err(SealError::EmptyAgeRecipients {
+                path: PathBuf::from(&target.rel),
+            });
+        }
+
+        let meta = inspect_bundle_metadata(&target.abs)?;
+        plan.push(PlannedRekey {
+            rel: target.rel,
+            recipient_count: expected.len(),
+            needs_update: meta.age_recipients != expected,
+        });
+    }
+
+    let mut outcomes = Vec::with_capacity(plan.len());
+    for item in plan {
+        if !item.needs_update {
+            outcomes.push(RekeyOutcome {
+                bundle: item.rel,
+                status: RekeyStatus::Unchanged,
+                recipient_count: item.recipient_count,
+            });
+            continue;
+        }
+
+        let age_key = keys.resolve(Some(&item.rel))?;
+        sops.update_keys(repo.as_path(), &item.rel, &age_key)?;
+        outcomes.push(RekeyOutcome {
+            bundle: item.rel,
+            status: RekeyStatus::Rekeyed,
+            recipient_count: item.recipient_count,
+        });
+    }
+
+    Ok(outcomes)
+}
+
+/// Generates a fresh X25519 `age` keypair in zeroized memory and stores it
+/// directly in 1Password without touching disk.
+///
+/// # Errors
+///
+/// Returns [`SealError`] if OS randomness or 1Password item creation fails.
+pub fn keygen_to_op(
+    op: &dyn OpRunner,
+    vault: &OpItemSegment,
+    title: &OpItemSegment,
+) -> Result<KeygenOutcome, SealError> {
+    let (public_key, private_key) = generate_x25519_keypair()?;
+    let op_ref = op.create_age_key_item(vault, title, &public_key, &private_key)?;
+    drop(private_key);
+
+    Ok(KeygenOutcome { public_key, op_ref })
+}
+
+/// Verifies SOPS bundles against `.sops.yaml` creation rules, secret-name
+/// invariants, and (for repo-wide runs) `.seal.toml` parity groups without
+/// decrypting any values.
+///
+/// # Errors
+///
+/// Returns [`SealError`] if `repo_root`, `.sops.yaml`, or `.seal.toml` cannot
+/// be loaded or directory traversal fails.
 pub fn verify_bundles(
     repo_root: &Path,
     explicit_paths: &[PathBuf],
 ) -> Result<VerifyReport, SealError> {
     let repo = RepoRoot::open(repo_root)?;
     let config = SopsConfig::load(repo.as_path())?;
-    let targets: Vec<RepoBundlePath> = if explicit_paths.is_empty() {
-        repo.discover_bundles()?
+    let seal_config = if explicit_paths.is_empty() {
+        SealConfig::load_optional(repo.as_path())?
     } else {
-        let mut resolved = Vec::with_capacity(explicit_paths.len());
-        for path in explicit_paths {
-            resolved.push(repo.resolve_bundle_path(path)?);
-        }
-        resolved
+        None
     };
 
+    let targets = resolve_repo_targets(&repo, explicit_paths)?;
+
     let mut checks = Vec::with_capacity(targets.len());
+    let mut inspected_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut failed = 0_usize;
 
     for target in targets {
@@ -514,7 +695,10 @@ pub fn verify_bundles(
                         errors.push("matched no creation_rule in .sops.yaml".to_owned());
                     }
                 }
-                (meta.keys.len(), meta.age_recipients.len())
+                let count = meta.keys.len();
+                let rc = meta.age_recipients.len();
+                inspected_keys.insert(target.rel.clone(), meta.keys.into_iter().collect());
+                (count, rc)
             }
             Err(err) => {
                 errors.push(err.to_string());
@@ -535,12 +719,88 @@ pub fn verify_bundles(
         });
     }
 
+    let parity = match seal_config {
+        Some(cfg) => verify_parity_groups(&repo, cfg.parity_groups(), &inspected_keys),
+        None => Vec::new(),
+    };
+    let parity_failed = parity.iter().filter(|p| !p.ok).count();
+
     Ok(VerifyReport {
-        ok: failed == 0,
+        ok: failed == 0 && parity_failed == 0,
         checked: checks.len(),
         failed,
         bundles: checks,
+        parity,
     })
+}
+
+fn verify_parity_groups(
+    repo: &RepoRoot,
+    groups: &[Vec<String>],
+    inspected_keys: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<ParityCheck> {
+    let mut results = Vec::with_capacity(groups.len());
+
+    for group in groups {
+        let mut errors = Vec::new();
+        let mut seen_rels: BTreeSet<String> = BTreeSet::new();
+        let mut member_sets: Vec<(String, BTreeSet<String>)> = Vec::with_capacity(group.len());
+
+        for entry in group {
+            match repo.resolve_bundle_path(Path::new(entry)) {
+                Ok(resolved) => {
+                    if !seen_rels.insert(resolved.rel.clone()) {
+                        errors.push(format!(
+                            "duplicate normalized bundle path {:?} in parity group",
+                            resolved.rel
+                        ));
+                        continue;
+                    }
+                    if let Some(keys) = inspected_keys.get(&resolved.rel) {
+                        member_sets.push((resolved.rel, keys.clone()));
+                    } else {
+                        match inspect_bundle_metadata(&resolved.abs) {
+                            Ok(meta) => {
+                                member_sets.push((resolved.rel, meta.keys.into_iter().collect()));
+                            }
+                            Err(err) => {
+                                errors.push(format!("{}: {err}", resolved.rel));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("{entry}: {err}"));
+                }
+            }
+        }
+
+        let mut union: BTreeSet<&str> = BTreeSet::new();
+        for (_, keys) in &member_sets {
+            for key in keys {
+                union.insert(key.as_str());
+            }
+        }
+
+        for (rel, keys) in &member_sets {
+            let missing: Vec<&str> = union
+                .iter()
+                .copied()
+                .filter(|k| !keys.contains(*k))
+                .collect();
+            if !missing.is_empty() {
+                errors.push(format!("{rel}: missing keys [{}]", missing.join(", ")));
+            }
+        }
+
+        results.push(ParityCheck {
+            bundles: group.clone(),
+            ok: errors.is_empty(),
+            errors,
+        });
+    }
+
+    results
 }
 
 fn format_recipient_drift(expected: &[String], actual: &[String]) -> String {
@@ -559,26 +819,94 @@ fn format_recipient_drift(expected: &[String], actual: &[String]) -> String {
     format!("age recipient drift ({})", parts.join("; "))
 }
 
-/// Checks local tooling (`sops`, `age`, `op`), `.sops.yaml`, and broker policy.
+/// Explicit CLI/env `age` key flag configured on the invocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExplicitAgeKeyFlag {
+    /// Neither `--age-key-file` nor `--age-key-op-ref` was specified.
+    #[default]
+    None,
+    /// `--age-key-file` / `SEAL_AGE_KEY_FILE` was specified.
+    File,
+    /// `--age-key-op-ref` / `SEAL_AGE_KEY_OP_REF` was specified.
+    OpRef,
+}
+
+/// Highest-precedence ambient `SOPS_AGE_KEY*` environment variable detected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AmbientSopsKeyEnv {
+    /// No `SOPS_AGE_KEY*` environment variable is set.
+    #[default]
+    None,
+    /// `SOPS_AGE_KEY_CMD` is set.
+    Cmd,
+    /// `SOPS_AGE_KEY` is set.
+    Key,
+    /// `SOPS_AGE_KEY_FILE` is set.
+    File,
+}
+
+/// Ambient environment signals inspected by [`doctor`] without exposing secret values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctorEnv {
+    /// Explicit CLI/env `age` key flag configured for the invocation.
+    pub explicit_flag: ExplicitAgeKeyFlag,
+    /// Highest-precedence ambient `SOPS_AGE_KEY*` environment variable set.
+    pub ambient_sops_key: AmbientSopsKeyEnv,
+    /// `OP_SERVICE_ACCOUNT_TOKEN` is set and non-empty.
+    pub op_service_account_token_set: bool,
+}
+
+impl DoctorEnv {
+    /// Inspects presence (never values) of relevant environment variables in
+    /// the current process alongside explicit CLI key flags.
+    #[must_use]
+    pub fn from_process(explicit_flag: ExplicitAgeKeyFlag) -> Self {
+        let ambient_sops_key = if is_non_empty_env("SOPS_AGE_KEY_CMD") {
+            AmbientSopsKeyEnv::Cmd
+        } else if is_non_empty_env("SOPS_AGE_KEY") {
+            AmbientSopsKeyEnv::Key
+        } else if is_non_empty_env("SOPS_AGE_KEY_FILE") {
+            AmbientSopsKeyEnv::File
+        } else {
+            AmbientSopsKeyEnv::None
+        };
+
+        Self {
+            explicit_flag,
+            ambient_sops_key,
+            op_service_account_token_set: is_non_empty_env("OP_SERVICE_ACCOUNT_TOKEN"),
+        }
+    }
+}
+
+fn is_non_empty_env(name: &str) -> bool {
+    env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// Checks local tooling (`sops`, `age`, `op`), active `age` key source,
+/// `.sops.yaml`, `.seal.toml`, and broker policy.
 #[must_use]
 pub fn doctor(
     sops: &dyn SopsRunner,
     op: &dyn OpRunner,
     repo_root: &Path,
     policy_path: &Path,
+    doctor_env: &DoctorEnv,
 ) -> DoctorReport {
-    doctor_with_age_probe(sops, op, repo_root, policy_path, || {
+    doctor_with_age_probe(sops, op, repo_root, policy_path, doctor_env, || {
         probe_binary_version("age")
     })
 }
 
-/// Checks local tooling with an injectable `age` probe for deterministic tests.
+/// Checks local tooling with an injectable `age` probe and environment snapshot
+/// for deterministic tests.
 #[must_use]
 pub fn doctor_with_age_probe<F>(
     sops: &dyn SopsRunner,
     op: &dyn OpRunner,
     repo_root: &Path,
     policy_path: &Path,
+    doctor_env: &DoctorEnv,
     probe_age: F,
 ) -> DoctorReport
 where
@@ -607,31 +935,93 @@ where
         },
     ];
 
-    let (sops_config_ok, creation_rules, sops_config_error) = match SopsConfig::load(repo_root) {
-        Ok(cfg) => (true, cfg.rule_count(), None),
-        Err(err) => (false, 0, Some(err.to_string())),
+    let sops_config = match SopsConfig::load(repo_root) {
+        Ok(cfg) => SopsConfigStatus {
+            ok: true,
+            creation_rules: cfg.rule_count(),
+            error: None,
+        },
+        Err(err) => SopsConfigStatus {
+            ok: false,
+            creation_rules: 0,
+            error: Some(err.to_string()),
+        },
     };
 
-    let (broker_policy_ok, broker_profiles, broker_policy_error) =
-        match BrokerPolicy::load(policy_path) {
-            Ok(policy) => (true, policy.profiles.len(), None),
-            Err(err) => (false, 0, Some(err.to_string())),
-        };
+    let seal_config = match SealConfig::load_optional(repo_root) {
+        Ok(Some(cfg)) => SealConfigStatus {
+            present: true,
+            ok: true,
+            key_rules: cfg.key_rule_count(),
+            parity_groups: cfg.parity_group_count(),
+            error: None,
+        },
+        Ok(None) => SealConfigStatus {
+            present: false,
+            ok: true,
+            key_rules: 0,
+            parity_groups: 0,
+            error: None,
+        },
+        Err(err) => SealConfigStatus {
+            present: true,
+            ok: false,
+            key_rules: 0,
+            parity_groups: 0,
+            error: Some(err.to_string()),
+        },
+    };
+
+    let age_key_source = resolve_age_key_source_label(doctor_env, &seal_config);
+
+    let broker_policy = match BrokerPolicy::load(policy_path) {
+        Ok(policy) => BrokerPolicyStatus {
+            ok: true,
+            profiles: policy.profiles.len(),
+            error: None,
+        },
+        Err(err) => BrokerPolicyStatus {
+            ok: false,
+            profiles: 0,
+            error: Some(err.to_string()),
+        },
+    };
 
     DoctorReport {
         ok: sops_ok,
         tools,
-        sops_config_ok,
-        creation_rules,
-        sops_config_error,
-        broker_policy_ok,
-        broker_profiles,
-        broker_policy_error,
+        age_key_source,
+        op_service_account_token_set: doctor_env.op_service_account_token_set,
+        sops_config,
+        seal_config,
+        broker_policy,
+    }
+}
+
+fn resolve_age_key_source_label(doctor_env: &DoctorEnv, seal_config: &SealConfigStatus) -> String {
+    match doctor_env.explicit_flag {
+        ExplicitAgeKeyFlag::File => return "--age-key-file".to_owned(),
+        ExplicitAgeKeyFlag::OpRef => return "--age-key-op-ref".to_owned(),
+        ExplicitAgeKeyFlag::None => {}
+    }
+    if seal_config.present && seal_config.ok && seal_config.key_rules > 0 {
+        return ".seal.toml".to_owned();
+    }
+    match doctor_env.ambient_sops_key {
+        AmbientSopsKeyEnv::Cmd => "env:SOPS_AGE_KEY_CMD".to_owned(),
+        AmbientSopsKeyEnv::Key => "env:SOPS_AGE_KEY".to_owned(),
+        AmbientSopsKeyEnv::File => "env:SOPS_AGE_KEY_FILE".to_owned(),
+        AmbientSopsKeyEnv::None => "default".to_owned(),
     }
 }
 
 /// Decrypts one or more local bundles into a validated, collision-free secret
 /// map suitable for injecting into a child process environment.
+///
+/// Relative bundle paths are anchored to the current working directory via
+/// [`std::path::absolute`] before matching against `repo_root`'s `.seal.toml`
+/// rules, so relative `--repo` values match accurately and out-of-repo CWD
+/// bundles cannot spoof repository key rules.
 ///
 /// # Errors
 ///
@@ -639,16 +1029,28 @@ where
 /// or duplicate keys across bundles.
 pub fn merge_local_bundles(
     sops: &dyn SopsRunner,
+    keys: &AgeKeyResolver<'_>,
+    repo_root: Option<&Path>,
     bundles: &[PathBuf],
 ) -> Result<BTreeMap<SecretName, SecretValue>, SealError> {
+    let opened_repo = repo_root.and_then(|root| RepoRoot::open(root).ok());
     let mut merged: BTreeMap<SecretName, SecretValue> = BTreeMap::new();
     let mut owner: BTreeMap<String, String> = BTreeMap::new();
 
     for bundle in bundles {
         let format = BundleFormat::from_path(bundle)?;
         require_regular_bundle_file(bundle)?;
+        let abs_bundle = std::path::absolute(bundle).map_err(|source| SealError::Io {
+            context: format!("resolving bundle path {}", bundle.display()),
+            source,
+        })?;
+        let rel_path = opened_repo
+            .as_ref()
+            .and_then(|repo| repo.resolve_bundle_path(&abs_bundle).ok())
+            .map(|resolved| resolved.rel);
+        let age_key = keys.resolve(rel_path.as_deref())?;
         let source_label = bundle.display().to_string();
-        let decrypted = sops.decrypt_map(bundle, format)?;
+        let decrypted = sops.decrypt_map(bundle, format, &age_key)?;
         for (raw_key, value) in decrypted {
             let key = SecretName::parse(&raw_key)?;
             if let Some(first) = owner.get(key.as_str()) {
@@ -664,6 +1066,43 @@ pub fn merge_local_bundles(
     }
 
     Ok(merged)
+}
+
+/// Filters a merged secret map strictly to `only`, failing fast with
+/// [`SealError::KeyNotFound`] if any requested key is absent.
+///
+/// When `only` is empty, returns `secrets` unchanged. Excluded secrets are
+/// immediately dropped and scrubbed via [`ZeroizeOnDrop`](zeroize::ZeroizeOnDrop).
+///
+/// # Errors
+///
+/// Returns [`SealError::KeyNotFound`] when a requested key is not present.
+pub fn filter_secrets(
+    mut secrets: BTreeMap<SecretName, SecretValue>,
+    only: &[SecretName],
+    source_hint: &Path,
+) -> Result<BTreeMap<SecretName, SecretValue>, SealError> {
+    if only.is_empty() {
+        return Ok(secrets);
+    }
+
+    for key in only {
+        if !secrets.contains_key(key) {
+            return Err(SealError::KeyNotFound {
+                key: key.to_string(),
+                path: source_hint.to_path_buf(),
+            });
+        }
+    }
+
+    let mut filtered = BTreeMap::new();
+    for key in only {
+        if let Some((k, v)) = secrets.remove_entry(key) {
+            filtered.insert(k, v);
+        }
+    }
+    drop(secrets);
+    Ok(filtered)
 }
 
 struct TempFileGuard {
