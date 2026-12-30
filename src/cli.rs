@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
 
-use crate::model::{OpReference, SecretName};
-use crate::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH};
+use seal::model::{OpReference, SecretName};
+use seal::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH};
 
 /// Agent-safe CLI for SOPS + age secrets, 1Password sealing, and scoped runtime injection.
 #[derive(Debug, Parser)]
@@ -67,7 +67,7 @@ pub enum Commands {
 
     /// Print secret key names only (never values, zero decryption) for a bundle or profile.
     Keys {
-        /// Bundle file path or host broker profile name.
+        /// Bundle file path (resolved against `--repo` first) or host broker profile name.
         target: String,
     },
 
@@ -131,11 +131,15 @@ pub enum Commands {
 
     /// Execute a command with scoped secrets injected into its environment.
     Run {
-        /// Comma-separated host broker profile names (ignored when `--bundle` is set).
-        #[arg(value_name = "PROFILES", required_unless_present = "bundles")]
+        /// Comma-separated host broker profile names.
+        #[arg(
+            value_name = "PROFILES",
+            required_unless_present = "bundles",
+            conflicts_with = "bundles"
+        )]
         profiles: Option<String>,
 
-        /// Decrypt local SOPS bundle(s) directly instead of using the host root broker.
+        /// Decrypt local SOPS bundle(s) directly (relative paths resolve against `--repo` first).
         #[arg(long = "bundle", value_name = "PATH")]
         bundles: Vec<PathBuf>,
 

@@ -1,9 +1,10 @@
-//! Parsing for `.sops.yaml` creation rules, host broker `policy.json`, and
-//! repository bundle discovery.
+//! Parsing for `.sops.yaml` creation rules, host broker `policy.json`,
+//! canonical repository roots, and repository bundle discovery.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 use serde::Deserialize;
@@ -17,6 +18,159 @@ pub const DEFAULT_POLICY_PATH: &str = "/etc/sops-access/policy.json";
 /// Default path of the root-owned broker executable invoked via `sudo -n`.
 pub const DEFAULT_BROKER_PATH: &str = "/usr/local/sbin/sops-workspace-run";
 
+/// Canonicalized repository root directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRoot(PathBuf);
+
+/// A validated bundle path guaranteed to reside inside a [`RepoRoot`] without
+/// traversing any symlinks inside the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoBundlePath {
+    /// Canonical absolute path on disk.
+    pub abs: PathBuf,
+    /// Forward-slash repository-relative path matched against `.sops.yaml`.
+    pub rel: String,
+}
+
+impl RepoRoot {
+    /// Resolves and canonicalizes a repository root directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::Io`] if the path does not exist or is not a directory.
+    pub fn open(path: &Path) -> Result<Self, SealError> {
+        let canonical = fs::canonicalize(path).map_err(|source| SealError::Io {
+            context: format!("resolving repository root {}", path.display()),
+            source,
+        })?;
+        if !canonical.is_dir() {
+            return Err(SealError::Io {
+                context: format!("repository root {} is not a directory", path.display()),
+                source: io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+            });
+        }
+        Ok(Self(canonical))
+    }
+
+    /// Returns the canonicalized repository root path.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Resolves `input` inside this repository root, safely handling symlinked
+    /// repository ancestors (such as macOS `/var -> /private/var`) while
+    /// rejecting both out-of-repo paths and symlinks inside the repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::PathOutsideRepo`], [`SealError::SymlinkDisallowed`],
+    /// or [`SealError::Io`].
+    pub fn resolve_bundle_path(&self, input: &Path) -> Result<RepoBundlePath, SealError> {
+        let rel_path = if input.is_absolute() {
+            self.strip_repo_prefix(input)?
+        } else {
+            let candidate = normalize_lexical(&self.0.join(input));
+            candidate
+                .strip_prefix(&self.0)
+                .ok()
+                .ok_or_else(|| SealError::PathOutsideRepo {
+                    path: input.to_path_buf(),
+                    repo_root: self.0.clone(),
+                })?
+                .to_path_buf()
+        };
+
+        // Walk each relative component from the canonical repo root and reject
+        // any symlink (including dangling leaf symlinks) inside the repository.
+        let mut cursor = self.0.clone();
+        let mut segments = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(part) => {
+                    cursor.push(part);
+                    match fs::symlink_metadata(&cursor) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(SealError::SymlinkDisallowed { path: cursor });
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(source) => {
+                            return Err(SealError::Io {
+                                context: format!("inspecting {}", cursor.display()),
+                                source,
+                            });
+                        }
+                    }
+                    segments.push(part.to_string_lossy().into_owned());
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err(SealError::PathOutsideRepo {
+                        path: input.to_path_buf(),
+                        repo_root: self.0.clone(),
+                    });
+                }
+            }
+        }
+
+        if segments.is_empty() {
+            return Err(SealError::PathOutsideRepo {
+                path: input.to_path_buf(),
+                repo_root: self.0.clone(),
+            });
+        }
+
+        Ok(RepoBundlePath {
+            abs: cursor,
+            rel: segments.join("/"),
+        })
+    }
+
+    /// Walks normalized ancestors of an absolute `input` top-down to find the
+    /// shallowest existing prefix that canonicalizes to this repository root.
+    /// Stopping at the shallowest match prevents intra-repo symlinks deeper
+    /// than the root from being canonicalized away before the component check.
+    fn strip_repo_prefix(&self, input: &Path) -> Result<PathBuf, SealError> {
+        let normalized = normalize_lexical(input);
+        let ancestors: Vec<&Path> = normalized.ancestors().collect();
+        for ancestor in ancestors.into_iter().rev() {
+            match fs::canonicalize(ancestor) {
+                Ok(canon) if canon == self.0 => {
+                    let rel = normalized.strip_prefix(ancestor).ok().ok_or_else(|| {
+                        SealError::PathOutsideRepo {
+                            path: input.to_path_buf(),
+                            repo_root: self.0.clone(),
+                        }
+                    })?;
+                    return Ok(rel.to_path_buf());
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Ok(_) | Err(_) => {}
+            }
+        }
+        Err(SealError::PathOutsideRepo {
+            path: input.to_path_buf(),
+            repo_root: self.0.clone(),
+        })
+    }
+
+    /// Discovers all `.sops.json`, `.sops.yaml`, and `.sops.yml` files under
+    /// this repository root, skipping `.git`, `target`, `node_modules`, and
+    /// symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::Io`] on filesystem traversal errors.
+    pub fn discover_bundles(&self) -> Result<Vec<RepoBundlePath>, SealError> {
+        let mut found = Vec::new();
+        walk_dir(&self.0, &self.0, &mut found)?;
+        found.sort_by(|a, b| a.rel.cmp(&b.rel));
+        Ok(found)
+    }
+}
+
 /// Parsed `.sops.yaml` configuration containing compiled creation rules.
 #[derive(Debug, Clone)]
 pub struct SopsConfig {
@@ -25,7 +179,6 @@ pub struct SopsConfig {
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
-    pattern: String,
     regex: Regex,
     age_recipients: Vec<String>,
 }
@@ -73,18 +226,27 @@ impl SopsConfig {
     ///
     /// Returns [`SealError::Yaml`] or [`SealError::Regex`].
     pub fn parse(yaml: &str) -> Result<Self, SealError> {
-        let raw: RawSopsConfig =
-            serde_saphyr::from_str(yaml).map_err(|source| SealError::Yaml {
+        let raw: RawSopsConfig = serde_saphyr::from_str(yaml).map_err(|err| {
+            let reason = match err.location() {
+                Some(loc) => format!(
+                    "invalid YAML (line {}, column {})",
+                    loc.line(),
+                    loc.column()
+                ),
+                None => "invalid YAML syntax".to_owned(),
+            };
+            SealError::Yaml {
                 context: "parsing .sops.yaml".to_owned(),
-                source: Box::new(source),
-            })?;
+                reason,
+            }
+        })?;
 
         let mut rules = Vec::with_capacity(raw.creation_rules.len());
         for rule in raw.creation_rules {
             let pattern = rule.path_regex.unwrap_or_else(|| ".*".to_owned());
-            let regex = Regex::new(&pattern).map_err(|source| SealError::Regex {
-                pattern: pattern.clone(),
-                source,
+            let regex = Regex::new(&pattern).map_err(|err| SealError::Regex {
+                pattern,
+                reason: err.to_string(),
             })?;
 
             let mut recipients = BTreeSet::new();
@@ -106,7 +268,6 @@ impl SopsConfig {
             }
 
             rules.push(CompiledRule {
-                pattern,
                 regex,
                 age_recipients: recipients.into_iter().collect(),
             });
@@ -130,15 +291,6 @@ impl SopsConfig {
             .find(|rule| rule.regex.is_match(rel_path))
             .map(|rule| rule.age_recipients.as_slice())
     }
-
-    /// Returns the matching `path_regex` pattern for a repo-relative path, if any.
-    #[must_use]
-    pub fn matching_pattern(&self, rel_path: &str) -> Option<&str> {
-        self.rules
-            .iter()
-            .find(|rule| rule.regex.is_match(rel_path))
-            .map(|rule| rule.pattern.as_str())
-    }
 }
 
 /// Host broker policy file (`/etc/sops-access/policy.json`).
@@ -156,9 +308,6 @@ pub struct BrokerPolicy {
 pub struct BrokerRuntime {
     /// Directory containing deployed encrypted `<profile>.sops.json` files.
     pub profiles_directory: PathBuf,
-    /// Path to the host `sops` binary.
-    #[serde(default)]
-    pub sops_binary: Option<PathBuf>,
 }
 
 /// Single profile declaration in `policy.json`.
@@ -182,9 +331,13 @@ impl BrokerPolicy {
             path: path.to_path_buf(),
             source,
         })?;
-        serde_json::from_str(&content).map_err(|source| SealError::Json {
+        serde_json::from_str(&content).map_err(|err| SealError::Json {
             context: format!("parsing broker policy {}", path.display()),
-            source,
+            reason: format!(
+                "invalid JSON (line {}, column {})",
+                err.line(),
+                err.column()
+            ),
         })
     }
 
@@ -193,8 +346,8 @@ impl BrokerPolicy {
     ///
     /// # Errors
     ///
-    /// Returns [`SealError::InvalidProfileName`], [`SealError::ProfileNotFound`],
-    /// or [`SealError::MixedCompanies`].
+    /// Returns [`SealError::InvalidProfileName`], [`SealError::DuplicateProfile`],
+    /// [`SealError::ProfileNotFound`], or [`SealError::MixedCompanies`].
     pub fn validate_profile_selection(
         &self,
         raw_list: &str,
@@ -205,34 +358,34 @@ impl BrokerPolicy {
                 name: String::new(),
             });
         }
-        let mut seen = BTreeSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut parsed = Vec::new();
-        let mut first_profile: Option<(String, String)> = None;
+        let mut first_profile: Option<(&str, &str)> = None;
 
         for token in raw_list.split(',') {
             let profile = ProfileName::parse(token)?;
-            if !seen.insert(profile.as_str().to_owned()) {
-                return Err(SealError::InvalidProfileName {
-                    name: format!("duplicate profile {token}"),
+            if !seen.insert(token) {
+                return Err(SealError::DuplicateProfile {
+                    profile: token.to_owned(),
                 });
             }
-            let Some(meta) = self.profiles.get(profile.as_str()) else {
+            let Some(meta) = self.profiles.get(token) else {
                 return Err(SealError::ProfileNotFound {
-                    profile: profile.to_string(),
+                    profile: token.to_owned(),
                     policy_path: policy_path.to_path_buf(),
                 });
             };
-            if let Some((ref first_name, ref first_company)) = first_profile {
-                if first_company != &meta.company {
+            if let Some((first_name, first_company)) = first_profile {
+                if first_company != meta.company.as_str() {
                     return Err(SealError::MixedCompanies {
-                        first: first_name.clone(),
-                        first_company: first_company.clone(),
-                        second: profile.to_string(),
+                        first: first_name.to_owned(),
+                        first_company: first_company.to_owned(),
+                        second: token.to_owned(),
                         second_company: meta.company.clone(),
                     });
                 }
             } else {
-                first_profile = Some((profile.to_string(), meta.company.clone()));
+                first_profile = Some((token, meta.company.as_str()));
             }
             parsed.push(profile);
         }
@@ -241,23 +394,67 @@ impl BrokerPolicy {
     }
 }
 
-/// Discovers all `.sops.json`, `.sops.yaml`, and `.sops.yml` files under
-/// `root`, skipping `.git` and `target` directories.
+/// Verifies that `path` exists as a regular file and is not a symlink.
 ///
 /// # Errors
 ///
-/// Returns [`SealError::Io`] on filesystem traversal errors.
-pub fn discover_bundles(root: &Path) -> Result<Vec<PathBuf>, SealError> {
-    let mut found = Vec::new();
-    walk_dir(root, &mut found)?;
-    found.sort();
-    Ok(found)
+/// Returns [`SealError::BundleNotFound`], [`SealError::SymlinkDisallowed`],
+/// [`SealError::NotARegularFile`], or [`SealError::Io`].
+pub(crate) fn require_regular_bundle_file(path: &Path) -> Result<(), SealError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            SealError::BundleNotFound {
+                path: path.to_path_buf(),
+            }
+        } else {
+            SealError::Io {
+                context: format!("inspecting bundle {}", path.display()),
+                source: err,
+            }
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(SealError::SymlinkDisallowed {
+            path: path.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(SealError::NotARegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
-fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), SealError> {
-    if !dir.exists() {
-        return Ok(());
+/// Resolves an explicit bundle path, checking `repo_root` before the current
+/// working directory for relative inputs.
+///
+/// # Errors
+///
+/// Returns [`SealError::BundleNotFound`] when no file or symlink exists at the
+/// resolved location.
+pub fn resolve_bundle_input(candidate: &Path, repo_root: &Path) -> Result<PathBuf, SealError> {
+    if candidate.is_absolute() {
+        if fs::symlink_metadata(candidate).is_ok() {
+            return Ok(candidate.to_path_buf());
+        }
+        return Err(SealError::BundleNotFound {
+            path: candidate.to_path_buf(),
+        });
     }
+
+    let in_repo = repo_root.join(candidate);
+    if fs::symlink_metadata(&in_repo).is_ok() {
+        return Ok(in_repo);
+    }
+    if fs::symlink_metadata(candidate).is_ok() {
+        return Ok(candidate.to_path_buf());
+    }
+
+    Err(SealError::BundleNotFound { path: in_repo })
+}
+
+fn walk_dir(canon_root: &Path, dir: &Path, out: &mut Vec<RepoBundlePath>) -> Result<(), SealError> {
     let entries = fs::read_dir(dir).map_err(|source| SealError::Io {
         context: format!("reading directory {}", dir.display()),
         source,
@@ -282,52 +479,26 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), SealError> {
             if name == ".git" || name == "target" || name == "node_modules" {
                 continue;
             }
-            walk_dir(&path, out)?;
+            walk_dir(canon_root, &path, out)?;
         } else if file_type.is_file() && BundleFormat::from_path(&path).is_ok() {
-            out.push(path);
+            let rel = path
+                .strip_prefix(canon_root)
+                .ok()
+                .ok_or_else(|| SealError::PathOutsideRepo {
+                    path: path.clone(),
+                    repo_root: canon_root.to_path_buf(),
+                })?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push(RepoBundlePath { abs: path, rel });
         }
     }
     Ok(())
 }
 
-/// Resolves a bundle path relative to `repo_root` and rejects paths escaping
-/// outside `repo_root`.
-///
-/// # Errors
-///
-/// Returns [`SealError::PathOutsideRepo`] or [`SealError::Io`].
-pub fn repo_relative_path(repo_root: &Path, input: &Path) -> Result<(PathBuf, String), SealError> {
-    let canon_root = fs::canonicalize(repo_root).map_err(|source| SealError::Io {
-        context: format!("canonicalizing repo root {}", repo_root.display()),
-        source,
-    })?;
-
-    let candidate = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        canon_root.join(input)
-    };
-
-    let normalized = normalize_lexical(&candidate);
-    let Ok(rel) = normalized.strip_prefix(&canon_root) else {
-        return Err(SealError::PathOutsideRepo {
-            path: input.to_path_buf(),
-            repo_root: canon_root,
-        });
-    };
-
-    let rel_str = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
-
-    Ok((normalized, rel_str))
-}
-
 fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

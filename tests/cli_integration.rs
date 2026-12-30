@@ -8,19 +8,26 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 
 use seal::error::SealError;
-use seal::model::{BundleFormat, OpReference, SecretName, SecretValue, WriteStatus};
+use seal::model::{BundleFormat, OpReference, SecretName, SecretValue, UnsetMode, WriteStatus};
 use seal::onepassword::OpRunner;
-use seal::ops::{deliver_from_reader, import_from_op, inspect_keys, merge_local_bundles};
+use seal::ops::{
+    deliver_from_reader, doctor_with_age_probe, import_from_op, inspect_keys, list_bundles,
+    merge_local_bundles, set_secret, unset_secret, verify_bundles,
+};
 use seal::policy::{BrokerPolicy, SopsConfig};
-use seal::sops::SopsRunner;
+use seal::sops::{SopsRunner, inspect_bundle_metadata};
 use tempfile::TempDir;
 
 #[test]
 fn secret_value_debug_is_redacted() {
-    let secret = SecretValue::new("super-secret-token-value".to_owned()).unwrap();
+    let secret = SecretValue::try_new("super-secret-token-value".to_owned()).unwrap();
     let debug = format!("{secret:?}");
     assert_eq!(debug, "SecretValue([REDACTED])");
     assert!(!debug.contains("super-secret"));
+    assert!(matches!(
+        SecretValue::try_new("abc\0def".to_owned()),
+        Err(SealError::SecretContainsNull)
+    ));
 }
 
 #[test]
@@ -42,9 +49,22 @@ fn secret_name_rejects_reserved_session_and_invalid_names() {
         "SOPS_AGE_KEY_FILE",
         "AGE_SECRET_KEY",
         "INFISICAL_TOKEN",
+        "SEAL_AGE_KEY_FILE",
         "PATH",
         "HOME",
         "LD_PRELOAD",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PERL5OPT",
+        "PERL5LIB",
         "XDG_CONFIG_HOME",
         "LC_ALL",
         "BASH_FUNC_foo",
@@ -145,7 +165,7 @@ fn broker_policy_rejects_mixed_companies_and_duplicates() {
     ));
     assert!(matches!(
         policy.validate_profile_selection("alpha,alpha", &policy_path),
-        Err(SealError::InvalidProfileName { .. })
+        Err(SealError::DuplicateProfile { .. })
     ));
     assert!(matches!(
         policy.validate_profile_selection("missing", &policy_path),
@@ -172,7 +192,6 @@ impl SopsRunner for MockSops {
         &self,
         bundle: &Path,
         _format: BundleFormat,
-        _age_key_file: Option<&Path>,
     ) -> Result<BTreeMap<String, SecretValue>, SealError> {
         let store = self.store.lock().expect("mock store lock");
         let name = bundle
@@ -182,7 +201,7 @@ impl SopsRunner for MockSops {
             .into_owned();
         let kv = store.get(&name).cloned().unwrap_or_default();
         kv.into_iter()
-            .map(|(k, v)| Ok((k, SecretValue::new(v)?)))
+            .map(|(k, v)| Ok((k, SecretValue::try_new(v)?)))
             .collect()
     }
 
@@ -191,12 +210,12 @@ impl SopsRunner for MockSops {
         _repo_root: &Path,
         _rel_path: &str,
         _format: BundleFormat,
-        entries: &BTreeMap<String, SecretValue>,
+        entries: &BTreeMap<SecretName, SecretValue>,
     ) -> Result<String, SealError> {
         let mut obj = serde_json::Map::new();
         for key in entries.keys() {
             obj.insert(
-                key.clone(),
+                key.to_string(),
                 serde_json::Value::String("ENC[AES256_GCM,data:mock]".to_owned()),
             );
         }
@@ -207,6 +226,7 @@ impl SopsRunner for MockSops {
         &self,
         _repo_root: &Path,
         rel_path: &str,
+        _format: BundleFormat,
         key: &SecretName,
         value: &SecretValue,
     ) -> Result<(), SealError> {
@@ -248,7 +268,7 @@ struct MockOp {
 
 impl OpRunner for MockOp {
     fn read_secret(&self, _reference: &OpReference) -> Result<SecretValue, SealError> {
-        SecretValue::new(self.value.clone())
+        SecretValue::try_new(self.value.clone())
     }
 
     fn version(&self) -> Result<String, SealError> {
@@ -304,6 +324,16 @@ fn import_from_op_and_deliver_are_idempotent() {
     assert_eq!(results[2].status, WriteStatus::Written);
     assert_eq!(results[2].key, "ROTATED");
 
+    // Duplicate normalized bundle paths in deliveries are rejected.
+    let dup_deliveries = r#"{
+      "secrets/app.sops.json": { "EXISTING": "a" },
+      "./secrets/app.sops.json": { "EXISTING": "b" }
+    }"#;
+    assert!(matches!(
+        deliver_from_reader(&sops, repo, dup_deliveries.as_bytes()),
+        Err(SealError::InvalidDeliveries { .. })
+    ));
+
     let second_bundle = repo.join("secrets/second.sops.json");
     fs::write(&second_bundle, r#"{"EXISTING":"ENC[mock]"}"#).unwrap();
     sops.store
@@ -315,9 +345,306 @@ fn import_from_op_and_deliver_are_idempotent() {
             m
         });
     assert!(matches!(
-        merge_local_bundles(&sops, &[repo.join(&bundle_rel), second_bundle], None),
+        merge_local_bundles(&sops, &[repo.join(&bundle_rel), second_bundle]),
         Err(SealError::DuplicateKeyAcrossSources { .. })
     ));
+}
+
+#[test]
+fn malformed_yaml_error_never_echoes_plaintext_secret_snippet() {
+    let dir = TempDir::new().unwrap();
+    let bad_yaml = dir.path().join("broken.sops.yaml");
+    let leaked_sentinel = "TOP_SECRET_SENTINEL_NEVER_ECHO_999";
+    fs::write(
+        &bad_yaml,
+        format!("API_KEY: [unterminated {leaked_sentinel}"),
+    )
+    .unwrap();
+
+    let err = inspect_bundle_metadata(&bad_yaml).unwrap_err();
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains(leaked_sentinel),
+        "YAML parse error leaked file snippet: {rendered}"
+    );
+    assert!(rendered.contains("invalid YAML"));
+}
+
+#[test]
+fn opaque_yaml_json_and_regex_errors_never_leak_snippets() {
+    let sentinel = "TOP_SECRET_OPAQUE_ERROR_SENTINEL_777";
+
+    // SealError::Yaml from SopsConfig::parse
+    let yaml_err = SopsConfig::parse(&format!("creation_rules: [unterminated {sentinel}"))
+        .expect_err("malformed .sops.yaml must fail");
+    match &yaml_err {
+        SealError::Yaml { context, reason } => {
+            assert!(
+                context.contains(".sops.yaml"),
+                "unexpected context: {context}"
+            );
+            assert!(
+                reason.contains("invalid YAML"),
+                "unexpected reason: {reason}"
+            );
+            assert!(
+                !reason.contains(sentinel),
+                "YAML reason leaked sentinel: {reason}"
+            );
+        }
+        other => panic!("expected SealError::Yaml, got {other:?}"),
+    }
+    assert!(!yaml_err.to_string().contains(sentinel));
+
+    // SealError::Json from BrokerPolicy::load
+    let dir = TempDir::new().unwrap();
+    let bad_policy = dir.path().join("policy.json");
+    fs::write(&bad_policy, format!("{{\"secret\": \"{sentinel}\"")).unwrap();
+    let json_err = BrokerPolicy::load(&bad_policy).expect_err("malformed policy.json must fail");
+    match &json_err {
+        SealError::Json { context, reason } => {
+            assert!(
+                context.contains("broker policy"),
+                "unexpected context: {context}"
+            );
+            assert!(
+                reason.contains("invalid JSON (line "),
+                "unexpected reason: {reason}"
+            );
+            assert!(
+                !reason.contains(sentinel),
+                "JSON reason leaked sentinel: {reason}"
+            );
+        }
+        other => panic!("expected SealError::Json, got {other:?}"),
+    }
+    assert!(!json_err.to_string().contains(sentinel));
+
+    // SealError::Regex from SopsConfig::parse
+    let bad_pattern = "[unclosed";
+    let regex_err = SopsConfig::parse(&format!(
+        "creation_rules:\n  - path_regex: \"{bad_pattern}\"\n    age: age1test\n"
+    ))
+    .expect_err("invalid path_regex must fail");
+    match &regex_err {
+        SealError::Regex { pattern, reason } => {
+            assert_eq!(pattern, bad_pattern);
+            assert!(!reason.is_empty(), "regex error reason should be non-empty");
+        }
+        other => panic!("expected SealError::Regex, got {other:?}"),
+    }
+    assert!(regex_err.to_string().contains(bad_pattern));
+}
+
+#[test]
+fn verify_reports_invalid_secret_names_empty_recipients_and_drift_details() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join("secrets")).unwrap();
+    fs::write(
+        repo.join(".sops.yaml"),
+        r"creation_rules:
+  - path_regex: ^secrets/zero\.sops\.json$
+    age: ''
+  - path_regex: ^secrets/drift\.sops\.json$
+    age: age1expectedkey,age1sharedkey
+",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("secrets/zero.sops.json"),
+        r#"{
+  "PATH": "ENC[AES256_GCM,data:mock]",
+  "sops": {
+    "mac": "ENC[AES256_GCM,data:mac]",
+    "age": [{ "recipient": "age1unexpected" }]
+  }
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("secrets/drift.sops.json"),
+        r#"{
+  "GOOD_KEY": "ENC[AES256_GCM,data:mock]",
+  "sops": {
+    "mac": "ENC[AES256_GCM,data:mac]",
+    "age": [
+      { "recipient": "age1sharedkey" },
+      { "recipient": "age1stalekey" }
+    ]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let report = verify_bundles(repo, &[]).unwrap();
+    assert!(!report.ok);
+    assert_eq!(report.checked, 2);
+    assert_eq!(report.failed, 2);
+
+    let zero = report
+        .bundles
+        .iter()
+        .find(|b| b.path == "secrets/zero.sops.json")
+        .unwrap();
+    assert!(zero.errors.iter().any(|e| e.contains("session-owned")));
+    assert!(
+        zero.errors
+            .iter()
+            .any(|e| e.contains("zero age recipients"))
+    );
+
+    let drift = report
+        .bundles
+        .iter()
+        .find(|b| b.path == "secrets/drift.sops.json")
+        .unwrap();
+    assert!(
+        drift
+            .errors
+            .iter()
+            .any(|e| e.contains("missing: [age1expectedkey]")
+                && e.contains("unexpected: [age1stalekey]")),
+        "expected detailed drift message, got: {:?}",
+        drift.errors
+    );
+}
+
+#[test]
+fn inspect_keys_does_not_fall_through_to_policy_for_missing_file_paths() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let missing_policy = dir.path().join("no-policy.json");
+
+    let err = inspect_keys("secrets/missing.sops.json", repo, &missing_policy).unwrap_err();
+    assert!(
+        matches!(err, SealError::BundleNotFound { .. }),
+        "expected BundleNotFound for explicit path, got: {err:?}"
+    );
+}
+
+#[test]
+fn doctor_reports_config_and_policy_errors_and_list_bundles_fails_on_missing_root() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let sops = MockSops::new(BTreeMap::new());
+    let op = MockOp {
+        value: "v".to_owned(),
+    };
+
+    let report = doctor_with_age_probe(
+        &sops,
+        &op,
+        repo,
+        &dir.path().join("missing-policy.json"),
+        || Some("v1.4.0".to_owned()),
+    );
+    assert!(report.ok);
+    assert!(!report.sops_config_ok);
+    assert!(report.sops_config_error.is_some());
+    assert!(!report.broker_policy_ok);
+    assert!(report.broker_policy_error.is_some());
+
+    let _ = list_bundles(&dir.path().join("does-not-exist")).unwrap_err();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_repo_root_works_while_in_repo_symlinks_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let real_repo = dir.path().join("real-repo");
+    fs::create_dir_all(real_repo.join("secrets")).unwrap();
+    fs::write(
+        real_repo.join(".sops.yaml"),
+        "creation_rules:\n  - path_regex: ^secrets/.*\\.sops\\.json$\n    age: age1test\n",
+    )
+    .unwrap();
+
+    // Symlink pointing to the repo root itself (like macOS `/var -> /private/var`).
+    let link_repo = dir.path().join("link-repo");
+    symlink(&real_repo, &link_repo).unwrap();
+
+    let sops = MockSops::new(BTreeMap::new());
+    let created = set_secret(
+        &sops,
+        &link_repo,
+        Path::new("secrets/new.sops.json"),
+        &SecretName::parse("API_KEY").unwrap(),
+        &SecretValue::try_new("val".to_owned()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created.status, WriteStatus::Created);
+    assert!(real_repo.join("secrets/new.sops.json").is_file());
+
+    // Dangling symlink inside repo pointing outside must be refused.
+    let outside = dir.path().join("outside-target.sops.json");
+    let dangling_link = real_repo.join("secrets/evil.sops.json");
+    symlink(&outside, &dangling_link).unwrap();
+
+    let err = set_secret(
+        &sops,
+        &link_repo,
+        Path::new("secrets/evil.sops.json"),
+        &SecretName::parse("API_KEY").unwrap(),
+        &SecretValue::try_new("val".to_owned()).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, SealError::SymlinkDisallowed { .. }),
+        "expected SymlinkDisallowed for dangling symlink, got: {err:?}"
+    );
+    assert!(!outside.exists(), "must not create file through symlink");
+
+    // Existing symlink inside repo must also be refused by unset.
+    fs::write(&outside, r#"{"API_KEY":"ENC[mock]"}"#).unwrap();
+    let unset_err = unset_secret(
+        &sops,
+        &link_repo,
+        Path::new("secrets/evil.sops.json"),
+        &SecretName::parse("API_KEY").unwrap(),
+        UnsetMode::IfExists,
+    )
+    .unwrap_err();
+    assert!(matches!(unset_err, SealError::SymlinkDisallowed { .. }));
+
+    // Absolute new-file path under a symlinked repo root (including a new subdir) succeeds.
+    let abs_new = link_repo.join("secrets/new-sub/app.sops.json");
+    let created_abs = set_secret(
+        &sops,
+        &link_repo,
+        &abs_new,
+        &SecretName::parse("API_KEY").unwrap(),
+        &SecretValue::try_new("val".to_owned()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created_abs.status, WriteStatus::Created);
+    assert!(real_repo.join("secrets/new-sub/app.sops.json").is_file());
+
+    // Absolute path traversing an intra-repo directory symlink is rejected.
+    fs::create_dir_all(real_repo.join("other")).unwrap();
+    fs::write(
+        real_repo.join("other/target.sops.json"),
+        r#"{"API_KEY":"ENC[mock]"}"#,
+    )
+    .unwrap();
+    symlink("../other", real_repo.join("secrets/alias")).unwrap();
+
+    let alias_abs = real_repo.join("secrets/alias/target.sops.json");
+    let alias_err = set_secret(
+        &sops,
+        &real_repo,
+        &alias_abs,
+        &SecretName::parse("API_KEY").unwrap(),
+        &SecretValue::try_new("val".to_owned()).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(alias_err, SealError::SymlinkDisallowed { .. }),
+        "expected SymlinkDisallowed for absolute intra-repo symlink, got: {alias_err:?}"
+    );
 }
 
 struct E2eFixture {
@@ -332,9 +659,16 @@ impl E2eFixture {
         let sops_ok = Command::new("sops")
             .args(["--disable-version-check", "--version"])
             .output()
-            .is_ok();
-        let age_ok = Command::new("age-keygen").arg("--version").output().is_ok();
+            .is_ok_and(|o| o.status.success());
+        let age_ok = Command::new("age-keygen")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
         if !sops_ok || !age_ok {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "sops and age-keygen must be installed and runnable in CI (sops_ok={sops_ok}, age_ok={age_ok})"
+            );
             return None;
         }
 
@@ -360,7 +694,7 @@ impl E2eFixture {
         fs::write(
             repo.join(".sops.yaml"),
             format!(
-                "creation_rules:\n  - path_regex: ^secrets/profiles/.*\\.sops\\.json$\n    age: {public_key}\n"
+                "creation_rules:\n  - path_regex: ^secrets/profiles/.*\\.sops\\.(json|ya?ml)$\n    age: {public_key}\n"
             ),
         )
         .expect("write .sops.yaml");
@@ -385,7 +719,13 @@ impl E2eFixture {
         })
     }
 
-    fn run_seal(&self, args: &[&str], stdin_data: Option<&[u8]>, with_key: bool) -> Output {
+    fn run_seal_with_env(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        with_key: bool,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_seal"));
         cmd.args(["--repo", self.repo.to_str().expect("utf8 repo path")]);
         if with_key {
@@ -395,6 +735,9 @@ impl E2eFixture {
             ]);
         } else {
             cmd.env_remove("SOPS_AGE_KEY_FILE");
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -415,10 +758,14 @@ impl E2eFixture {
         }
         child.wait_with_output().expect("wait seal")
     }
+
+    fn run_seal(&self, args: &[&str], stdin_data: Option<&[u8]>, with_key: bool) -> Output {
+        self.run_seal_with_env(args, stdin_data, with_key, &[])
+    }
 }
 
 #[test]
-fn end_to_end_set_keys_deliver_and_verify() {
+fn end_to_end_set_keys_deliver_list_and_verify() {
     let Some(fx) = E2eFixture::setup() else {
         return;
     };
@@ -463,7 +810,13 @@ fn end_to_end_set_keys_deliver_and_verify() {
         fs::read(fx.repo.join("secrets/profiles/demo.sops.json")).unwrap()
     );
 
-    // 2. `seal keys` works without any private age key.
+    // 2. `seal list --bundles` discovers the created bundle.
+    let list_out = fx.run_seal(&["--json", "list", "--bundles"], None, false);
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json[0]["path"], "secrets/profiles/demo.sops.json");
+
+    // 3. `seal keys` works without any private age key.
     let keys_out = fx.run_seal(
         &["--json", "keys", "secrets/profiles/demo.sops.json"],
         None,
@@ -480,7 +833,7 @@ fn end_to_end_set_keys_deliver_and_verify() {
         vec!["API_TOKEN".to_owned()]
     );
 
-    // 3. `seal deliver` updates only changed keys and never prints values.
+    // 4. `seal deliver` updates only changed keys and never prints values.
     let deliver_json = format!(
         r#"{{"secrets/profiles/demo.sops.json":{{"API_TOKEN":"{secret_one}","SECOND_KEY":"{secret_two}"}}}}"#
     );
@@ -491,12 +844,97 @@ fn end_to_end_set_keys_deliver_and_verify() {
     assert!(deliver_stdout.contains("SECOND_KEY: written"));
     assert!(!deliver_stdout.contains(secret_two));
 
-    // 4. `seal verify` passes without private key.
+    // 5. `seal verify` passes without private key.
     assert!(fx.run_seal(&["verify"], None, false).status.success());
 }
 
 #[test]
-fn end_to_end_run_unset_and_tamper_detection() {
+fn end_to_end_yaml_bundle_lifecycle() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let secret_one = "ephemeral-yaml-secret-one";
+    let secret_two = "ephemeral-yaml-secret-two";
+
+    let create = fx.run_seal(
+        &[
+            "set",
+            "secrets/profiles/app.sops.yaml",
+            "DB_PASSWORD",
+            "--stdin",
+        ],
+        Some(secret_one.as_bytes()),
+        true,
+    );
+    assert!(
+        create.status.success(),
+        "{}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    let update = fx.run_seal(
+        &[
+            "set",
+            "secrets/profiles/app.sops.yaml",
+            "API_KEY",
+            "--stdin",
+        ],
+        Some(secret_two.as_bytes()),
+        true,
+    );
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stderr)
+    );
+
+    let keys_out = fx.run_seal(
+        &["--json", "keys", "secrets/profiles/app.sops.yaml"],
+        None,
+        false,
+    );
+    assert!(keys_out.status.success());
+    let keys_json: serde_json::Value = serde_json::from_slice(&keys_out.stdout).unwrap();
+    assert_eq!(
+        keys_json["keys"],
+        serde_json::json!(["API_KEY", "DB_PASSWORD"])
+    );
+
+    assert!(fx.run_seal(&["verify"], None, false).status.success());
+
+    let run_out = fx.run_seal(
+        &[
+            "run",
+            "--bundle",
+            "secrets/profiles/app.sops.yaml",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        true,
+    );
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let env_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(env_stdout.contains(&format!("DB_PASSWORD={secret_one}")));
+    assert!(env_stdout.contains(&format!("API_KEY={secret_two}")));
+
+    assert!(
+        fx.run_seal(
+            &["unset", "secrets/profiles/app.sops.yaml", "API_KEY"],
+            None,
+            true
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn end_to_end_run_strips_reserved_env_and_rejects_conflicting_args() {
     let Some(fx) = E2eFixture::setup() else {
         return;
     };
@@ -532,24 +970,90 @@ fn end_to_end_run_unset_and_tamper_detection() {
         .success()
     );
 
-    // `seal run --bundle` injects secrets and strips SOPS_AGE_KEY_FILE.
-    let bundle_abs = fx.repo.join("secrets/profiles/demo.sops.json");
-    let run_out = fx.run_seal(
+    // `seal run` rejects combining broker profiles and `--bundle`.
+    let conflict = fx.run_seal(
         &[
             "run",
+            "demo",
             "--bundle",
-            bundle_abs.to_str().unwrap(),
+            "secrets/profiles/demo.sops.json",
             "--",
             "/usr/bin/env",
         ],
         None,
         true,
     );
-    assert!(run_out.status.success());
+    assert!(!conflict.status.success());
+
+    // `seal run --bundle` injects secrets and strips SOPS_*, AGE_*, INFISICAL_*, SEAL_*.
+    let run_out = fx.run_seal_with_env(
+        &[
+            "run",
+            "--bundle",
+            "secrets/profiles/demo.sops.json",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        true,
+        &[
+            ("SOPS_TEST_LEAK", "must-strip"),
+            ("AGE_TEST_LEAK", "must-strip"),
+            ("INFISICAL_TOKEN", "must-strip"),
+            ("SEAL_AGE_KEY_FILE", fx.key_file.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
     let env_stdout = String::from_utf8_lossy(&run_out.stdout);
     assert!(env_stdout.contains(&format!("API_TOKEN={secret_one}")));
     assert!(env_stdout.contains(&format!("SECOND_KEY={secret_two}")));
     assert!(!env_stdout.contains("SOPS_AGE_KEY_FILE="));
+    assert!(!env_stdout.contains("SOPS_TEST_LEAK="));
+    assert!(!env_stdout.contains("AGE_TEST_LEAK="));
+    assert!(!env_stdout.contains("INFISICAL_TOKEN="));
+    assert!(!env_stdout.contains("SEAL_AGE_KEY_FILE="));
+}
+
+#[test]
+fn end_to_end_unset_and_tamper_detection() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let secret_one = "ephemeral-unset-secret-111";
+    let secret_two = "ephemeral-unset-secret-222";
+
+    assert!(
+        fx.run_seal(
+            &[
+                "set",
+                "secrets/profiles/demo.sops.json",
+                "API_TOKEN",
+                "--stdin"
+            ],
+            Some(secret_one.as_bytes()),
+            true,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        fx.run_seal(
+            &[
+                "set",
+                "secrets/profiles/demo.sops.json",
+                "SECOND_KEY",
+                "--stdin"
+            ],
+            Some(secret_two.as_bytes()),
+            true,
+        )
+        .status
+        .success()
+    );
 
     // `seal unset` removes SECOND_KEY; `--if-exists` succeeds when already absent.
     assert!(
@@ -582,11 +1086,18 @@ fn end_to_end_run_unset_and_tamper_detection() {
         vec!["API_TOKEN".to_owned()]
     );
 
-    // Tampered plaintext bundle fails `seal verify`.
+    // Tampered plaintext bundle fails `seal verify` cleanly (single error exit, no redundant stderr).
     fs::write(
         fx.repo.join("secrets/profiles/tampered.sops.json"),
         r#"{"LEAKED":"plaintext-not-encrypted"}"#,
     )
     .unwrap();
-    assert!(!fx.run_seal(&["verify"], None, false).status.success());
+    let verify_fail = fx.run_seal(&["verify"], None, false);
+    assert!(!verify_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_fail.stderr)
+            .trim()
+            .is_empty(),
+        "verify failure should report details on stdout, not duplicate on stderr"
+    );
 }

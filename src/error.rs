@@ -18,8 +18,10 @@ pub enum SealError {
         name: String,
     },
 
-    /// A secret variable uses a reserved tool prefix (`SOPS_`, `AGE_`, `INFISICAL_`).
-    #[error("reserved secret name {name:?}: prefixes SOPS_, AGE_, and INFISICAL_ are forbidden")]
+    /// A secret variable uses a reserved tool prefix (`SOPS_`, `AGE_`, `INFISICAL_`, `SEAL_`).
+    #[error(
+        "reserved secret name {name:?}: prefixes SOPS_, AGE_, INFISICAL_, and SEAL_ are forbidden"
+    )]
     ReservedSecretName {
         /// The offending variable name.
         name: String,
@@ -39,6 +41,13 @@ pub enum SealError {
         name: String,
     },
 
+    /// The same broker profile appeared more than once in a profile list.
+    #[error("duplicate profile {profile:?} in profile list")]
+    DuplicateProfile {
+        /// Duplicated profile name.
+        profile: String,
+    },
+
     /// A 1Password secret reference does not start with `op://vault/item/field`.
     #[error("invalid 1Password reference {reference:?}: expected op://<vault>/<item>/<field>")]
     InvalidOpRef {
@@ -53,6 +62,13 @@ pub enum SealError {
     /// Secret value contained a NUL byte.
     #[error("secret value must not contain NUL bytes")]
     SecretContainsNull,
+
+    /// Secret bytes were not valid UTF-8.
+    #[error("{context}: payload is not valid UTF-8")]
+    InvalidUtf8 {
+        /// Human-readable operation context.
+        context: String,
+    },
 
     /// Two profiles or bundles attempted to inject the same environment variable.
     #[error("duplicate secret key {key:?} defined in both {first:?} and {second:?}")]
@@ -96,10 +112,42 @@ pub enum SealError {
         path: PathBuf,
     },
 
+    /// A matching `creation_rule` declared zero `age` recipients.
+    #[error("creation_rule matching {path} declares zero age recipients")]
+    EmptyAgeRecipients {
+        /// Repo-relative bundle path.
+        path: PathBuf,
+    },
+
     /// A bundle file does not exist.
     #[error("bundle not found: {path}")]
     BundleNotFound {
         /// Missing file path.
+        path: PathBuf,
+    },
+
+    /// A profile's bundle was absent from both the repo source and deployed directory.
+    #[error("bundle for profile {profile:?} not found at {repo_path} or {deployed_path}")]
+    ProfileBundleNotFound {
+        /// Profile name.
+        profile: String,
+        /// Candidate path inside `--repo`.
+        repo_path: PathBuf,
+        /// Candidate path in the broker's deployed profiles directory.
+        deployed_path: PathBuf,
+    },
+
+    /// A target path exists but is not a regular file (e.g. a directory).
+    #[error("expected a regular file at {path}")]
+    NotARegularFile {
+        /// Offending path.
+        path: PathBuf,
+    },
+
+    /// A symlink was encountered inside the repository bundle path.
+    #[error("symlinks are disallowed for bundle paths: {path}")]
+    SymlinkDisallowed {
+        /// Offending symlink path.
         path: PathBuf,
     },
 
@@ -117,7 +165,7 @@ pub enum SealError {
     MalformedBundle {
         /// Bundle path.
         path: PathBuf,
-        /// Failure details.
+        /// Sanitized failure details (never raw secret lines).
         reason: String,
     },
 
@@ -135,13 +183,6 @@ pub enum SealError {
         key: String,
         /// Bundle path.
         path: PathBuf,
-    },
-
-    /// One or more bundles failed `seal verify`.
-    #[error("verification failed for {failures} bundle(s)")]
-    VerificationFailed {
-        /// Count of failing bundles.
-        failures: usize,
     },
 
     /// The host broker policy file does not exist or cannot be read.
@@ -189,32 +230,29 @@ pub enum SealError {
     },
 
     /// JSON serialization or deserialization failed.
-    #[error("{context}: {source}")]
+    #[error("{context}: {reason}")]
     Json {
         /// Human-readable operation context.
         context: String,
-        /// Underlying JSON error.
-        #[source]
-        source: serde_json::Error,
+        /// Sanitized failure details (never raw secret values).
+        reason: String,
     },
 
     /// YAML deserialization failed.
-    #[error("{context}: {source}")]
+    #[error("{context}: {reason}")]
     Yaml {
         /// Human-readable operation context.
         context: String,
-        /// Underlying YAML error.
-        #[source]
-        source: Box<serde_saphyr::Error>,
+        /// Sanitized failure details (never raw YAML snippets).
+        reason: String,
     },
 
     /// A `path_regex` in `.sops.yaml` failed to compile.
-    #[error("invalid path_regex {pattern:?} in .sops.yaml: {source}")]
+    #[error("invalid path_regex {pattern:?} in .sops.yaml: {reason}")]
     Regex {
         /// Pattern string.
         pattern: String,
-        /// Underlying regex error.
-        #[source]
-        source: regex::Error,
+        /// Regex compilation error description.
+        reason: String,
     },
 }

@@ -4,15 +4,16 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::SealError;
 
 /// Environment variable prefixes reserved for secret-management tooling.
-pub const RESERVED_PREFIXES: &[&str] = &["SOPS_", "AGE_", "INFISICAL_"];
+pub const RESERVED_PREFIXES: &[&str] = &["SOPS_", "AGE_", "INFISICAL_", "SEAL_"];
 
-/// Exact environment variable names owned by the interactive shell/session.
+/// Exact environment variable names owned by the interactive shell/session or
+/// runtime dynamic loaders/interpreters.
 pub const SESSION_EXACT_NAMES: &[&str] = &[
     "HOME",
     "PATH",
@@ -27,14 +28,25 @@ pub const SESSION_EXACT_NAMES: &[&str] = &[
     "TERMINFO",
     "SHELL",
     "MAIL",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "ZDOTDIR",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "PERL5LIB",
     "RUBYLIB",
     "RUBYOPT",
 ];
 
-/// Environment variable prefixes owned by the interactive shell/session.
-pub const SESSION_PREFIXES: &[&str] = &["XDG_", "LC_", "BASH_FUNC_"];
+/// Environment variable prefixes owned by the interactive shell/session or
+/// dynamic loader.
+pub const SESSION_PREFIXES: &[&str] = &["XDG_", "LC_", "BASH_FUNC_", "DYLD_"];
 
 /// A validated secret environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -104,7 +116,7 @@ pub fn is_reserved_env_name(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// Returns `true` when `name` is owned by the shell/session environment.
+/// Returns `true` when `name` is owned by the shell/session or loader environment.
 #[must_use]
 pub fn is_session_env_name(name: &str) -> bool {
     SESSION_EXACT_NAMES.contains(&name)
@@ -218,16 +230,17 @@ impl fmt::Display for OpReference {
 pub struct SecretValue(String);
 
 impl SecretValue {
-    /// Constructs a validated secret value.
+    /// Constructs a validated secret value, scrubbing `raw` on validation error.
     ///
     /// # Errors
     ///
     /// Returns [`SealError::EmptySecretValue`] or [`SealError::SecretContainsNull`].
-    pub fn new(raw: String) -> Result<Self, SealError> {
+    pub fn try_new(mut raw: String) -> Result<Self, SealError> {
         if raw.is_empty() {
             return Err(SealError::EmptySecretValue);
         }
         if raw.contains('\0') {
+            raw.zeroize();
             return Err(SealError::SecretContainsNull);
         }
         Ok(Self(raw))
@@ -238,6 +251,34 @@ impl SecretValue {
     #[must_use]
     pub fn expose(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for SecretValue {
+    type Error = SealError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+/// Internal serde helper that scrubs deserialized secret strings on drop even
+/// if parsing or validation fails partway through a JSON/YAML object.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub(crate) struct DeserializedSecret(String);
+
+impl DeserializedSecret {
+    pub(crate) fn into_secret_value(mut self) -> Result<SecretValue, SealError> {
+        SecretValue::try_new(std::mem::take(&mut self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for DeserializedSecret {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Self)
     }
 }
 
@@ -258,7 +299,8 @@ pub enum BundleFormat {
 }
 
 impl BundleFormat {
-    /// Infers the SOPS bundle format from a file path.
+    /// Infers the SOPS bundle format from a file path, rejecting bare config
+    /// files like `.sops.yaml`.
     ///
     /// # Errors
     ///
@@ -268,10 +310,15 @@ impl BundleFormat {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if name.ends_with(".sops.json") && name.len() > ".sops.json".len() {
+        if name
+            .strip_suffix(".sops.json")
+            .is_some_and(|stem| !stem.is_empty())
+        {
             Ok(Self::Json)
-        } else if (name.ends_with(".sops.yaml") && name.len() > ".sops.yaml".len())
-            || (name.ends_with(".sops.yml") && name.len() > ".sops.yml".len())
+        } else if name
+            .strip_suffix(".sops.yaml")
+            .or_else(|| name.strip_suffix(".sops.yml"))
+            .is_some_and(|stem| !stem.is_empty())
         {
             Ok(Self::Yaml)
         } else {
@@ -289,6 +336,15 @@ impl BundleFormat {
             Self::Yaml => "yaml",
         }
     }
+}
+
+/// Behavior when `unset_secret` targets a key absent from a bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsetMode {
+    /// Return [`SealError::KeyNotFound`] if the key is absent.
+    RequirePresent,
+    /// Succeed with `removed: false` if the key is already absent.
+    IfExists,
 }
 
 /// Outcome of writing a secret key into a SOPS bundle.
@@ -348,10 +404,10 @@ pub struct BundleKeys {
     pub keys: Vec<String>,
 }
 
-/// Outcome of `seal set` or `seal import-op`.
+/// Outcome of writing a single key in `seal set`, `seal import-op`, or `seal deliver`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SetOutcome {
-    /// Repository-relative or absolute bundle path.
+pub struct WriteOutcome {
+    /// Repository-relative bundle path.
     pub bundle: String,
     /// Secret key name.
     pub key: String,
@@ -366,19 +422,8 @@ pub struct UnsetOutcome {
     pub bundle: String,
     /// Secret key name.
     pub key: String,
-    /// Whether the key was removed (`false` only when `--if-exists` skipped a missing key).
+    /// Whether the key was removed (`false` only under [`UnsetMode::IfExists`]).
     pub removed: bool,
-}
-
-/// Single key delivery outcome from `seal deliver`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DeliverEntry {
-    /// Repository-relative bundle path.
-    pub bundle: String,
-    /// Secret key name.
-    pub key: String,
-    /// Whether the key changed on disk.
-    pub status: WriteStatus,
 }
 
 /// Verification result for one SOPS bundle.
@@ -431,8 +476,14 @@ pub struct DoctorReport {
     pub sops_config_ok: bool,
     /// Number of creation rules in `.sops.yaml` when present.
     pub creation_rules: usize,
+    /// Error summary when `.sops.yaml` could not be loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sops_config_error: Option<String>,
     /// Whether the host broker policy exists and parses cleanly.
     pub broker_policy_ok: bool,
     /// Number of declared broker profiles when present.
     pub broker_profiles: usize,
+    /// Error summary when broker policy could not be loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker_policy_error: Option<String>,
 }

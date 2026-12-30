@@ -7,7 +7,7 @@ Agent-safe CLI for **SOPS + `age`** secrets, **1Password (`op`)** sealing, and s
 - **Zero secrets in LLM context or argv:** Secrets are read over `stdin`, hidden TTY prompts, or `op read`, scrubbed from memory via `zeroize`, and passed only via `sops --value-stdin` or child process environment injection.
 - **Zero-decryption metadata for agents:** `seal keys` and `seal verify` inspect encrypted SOPS JSON/YAML bundles without requiring an `age` private key.
 - **Idempotent Git diffs:** `seal set` and `seal deliver` decrypt once and skip unchanged values so bundles stay byte-identical when nothing changed.
-- **Strict environment guardrails:** `seal run` strips `SOPS_*`, `AGE_*`, and `INFISICAL_*` from inherited environments, rejects reserved or session-owned variable names (`PATH`, `HOME`, `LD_PRELOAD`, `XDG_*`, etc.), refuses cross-profile key collisions, and delegates to the host root broker (`/usr/local/sbin/sops-workspace-run`) when running against host broker profiles.
+- **Strict environment guardrails:** `seal run` strips `SOPS_*`, `AGE_*`, `INFISICAL_*`, and `SEAL_*` from inherited environments, rejects reserved or session/loader/interpreter variable names (`PATH`, `HOME`, `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `XDG_*`, etc.), refuses cross-profile key collisions, and delegates to the host root broker (`/usr/local/sbin/sops-workspace-run`) when running against host broker profiles.
 
 ## Commands
 

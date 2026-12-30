@@ -6,7 +6,7 @@ on:
       - 'v*.*.*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -16,37 +16,69 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
-            archive: tar.gz
-          - target: aarch64-unknown-linux-gnu
+            expected_file: "ELF 64-bit.*x86-64.*static"
+            smoke_run: true
+          - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
-            archive: tar.gz
+            expected_file: "ELF 64-bit.*ARM aarch64.*static"
+            smoke_run: true
           - target: aarch64-apple-darwin
             os: macos-15-intel
-            archive: tar.gz
+            expected_file: "Mach-O 64-bit.*arm64"
+            smoke_run: false
           - target: x86_64-apple-darwin
             os: macos-15-intel
-            archive: tar.gz
+            expected_file: "Mach-O 64-bit.*x86_64"
+            smoke_run: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
-        run: cargo build --profile dist --locked --target ${{ matrix.target }}
-      - name: Package release archive
+      - name: Verify tag matches Cargo.toml version
         shell: bash
         run: |
           set -euo pipefail
+          crate_version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          expected_tag="v${crate_version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${expected_tag}" >&2
+            exit 1
+          fi
+      - name: Build release binary
+        run: cargo build --profile dist --locked --target ${{ matrix.target }}
+      - name: Verify binary architecture and package archive
+        shell: bash
+        env:
+          EXPECTED_FILE: ${{ matrix.expected_file }}
+          SMOKE_RUN: ${{ matrix.smoke_run }}
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/dist/seal"
+          file_desc="$(file "${bin}")"
+          echo "${file_desc}"
+          if ! printf '%s\n' "${file_desc}" | grep -Eq "${EXPECTED_FILE}"; then
+            echo "Binary file output did not match expected pattern: ${EXPECTED_FILE}" >&2
+            exit 1
+          fi
+          if [ "${SMOKE_RUN}" = "true" ]; then
+            "${bin}" --version
+          fi
+
           tag="${GITHUB_REF_NAME}"
           stage="seal-${tag}-${{ matrix.target }}"
           mkdir -p "${stage}"
-          cp "target/${{ matrix.target }}/dist/seal" "${stage}/seal"
+          cp "${bin}" "${stage}/seal"
           cp LICENSE README.md "${stage}/"
           tar -czf "${stage}.tar.gz" "${stage}"
-          sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+          else
+            shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: seal-${{ matrix.target }}
@@ -58,14 +90,19 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Generate combined checksums
+      - name: Verify artifact checksums and generate combined SHA256SUMS.txt
         working-directory: artifacts
-        run: sha256sum seal-*.tar.gz > SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          sha256sum -c seal-*.tar.gz.sha256
+          sha256sum seal-*.tar.gz > SHA256SUMS.txt
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

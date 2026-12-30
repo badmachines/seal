@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   check:
-    name: Format, Clippy & Tests
+    name: Format, Clippy & Tests (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,14 +18,41 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install age and sops for end-to-end integration tests
+      - name: Install checksum-verified age and sops for end-to-end tests
         run: |
           set -euo pipefail
-          curl -fsSL "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz" | tar -xz -C /tmp
+          AGE_TAR="/tmp/age-v1.4.0-linux-amd64.tar.gz"
+          AGE_SHA256="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz" \
+            -o "${AGE_TAR}"
+          printf '%s  %s\n' "${AGE_SHA256}" "${AGE_TAR}" | sha256sum -c -
+          tar -xzf "${AGE_TAR}" -C /tmp
           sudo install -m 0755 /tmp/age/age /tmp/age/age-keygen /usr/local/bin/
-          curl -fsSL "https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64" -o /tmp/sops
-          sudo install -m 0755 /tmp/sops /usr/local/bin/sops
+
+          SOPS_BIN="/tmp/sops"
+          SOPS_SHA256="e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/getsops/sops/releases/download/v3.13.3/sops-v3.13.3.linux.amd64" \
+            -o "${SOPS_BIN}"
+          printf '%s  %s\n' "${SOPS_SHA256}" "${SOPS_BIN}" | sha256sum -c -
+          sudo install -m 0755 "${SOPS_BIN}" /usr/local/bin/sops
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Lint install.sh
+        run: |
+          sh -n install.sh
+          shellcheck install.sh
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  test-macos:
+    name: Tests (macOS)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install age and sops
+        run: brew install age sops
+      - run: cargo test --locked
