@@ -2,6 +2,7 @@
 //! sealing, and scoped runtime environment injection.
 
 pub(crate) mod age_keys;
+pub(crate) mod atomic_fs;
 pub mod config;
 pub mod error;
 pub mod exec;

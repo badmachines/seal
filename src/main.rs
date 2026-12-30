@@ -2,8 +2,9 @@
 
 mod cli;
 
+use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,19 +12,64 @@ use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use zeroize::Zeroizing;
 
-use cli::{Cli, Commands};
-use seal::config::{AgeKeyResolver, SealConfig};
+use cli::{Cli, Commands, InitModeArg};
+use seal::config::{
+    AgeKeyResolver, AgeKeySources, AmbientKeyAvailability, SealConfig, UserConfig,
+    expand_age_key_file_path, resolve_user_config_path,
+};
 use seal::error::SealError;
 use seal::exec::{RunTarget, execute};
-use seal::model::{OpItemSegment, SecretName, SecretValue, UnsetMode, WriteOutcome};
-use seal::onepassword::ProcessOp;
+use seal::model::{
+    InitOutcome, OpItemSegment, OpReference, SecretName, SecretValue, UnsetMode, UserConfigMode,
+    WriteOutcome,
+};
+use seal::onepassword::{OpRunner, ProcessOp};
 use seal::ops::{
-    DoctorEnv, ExplicitAgeKeyFlag, deliver_from_reader, diff_keys, doctor, import_from_op,
-    inspect_keys, keygen_to_op, list_bundles, list_profiles, prepare_set_target, rekey_bundles,
-    set_secret_prepared, unset_secret, verify_bundles,
+    DoctorEnv, ExplicitAgeKeyFlag, InitOptions, deliver_from_reader, diff_keys, doctor,
+    import_from_op, init_user_config, inspect_keys, keygen_to_op, list_bundles, list_profiles,
+    prepare_set_target, rekey_bundles, set_secret_prepared, unset_secret, verify_bundles,
 };
 use seal::policy::resolve_bundle_input;
-use seal::sops::ProcessSops;
+use seal::sops::{ProcessSops, SopsRunner};
+
+#[derive(Clone, Copy)]
+struct InitCmdArgs<'a> {
+    mode: Option<InitModeArg>,
+    op_ref: Option<&'a OpReference>,
+    key_file: Option<&'a Path>,
+    force: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RunCmdArgs<'a> {
+    profiles: Option<&'a str>,
+    bundles: &'a [PathBuf],
+    only: &'a [SecretName],
+    command: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+struct SetCmdArgs<'a> {
+    bundle: &'a Path,
+    key: &'a SecretName,
+    value_file: Option<&'a Path>,
+    stdin: bool,
+    raw: bool,
+}
+
+#[derive(Clone, Copy)]
+struct UnsetCmdArgs<'a> {
+    bundle: &'a Path,
+    key: &'a SecretName,
+    if_exists: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ImportOpCmdArgs<'a> {
+    bundle: &'a Path,
+    key: &'a SecretName,
+    reference: &'a OpReference,
+}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -48,18 +94,22 @@ fn dispatch(
     let op = ProcessOp::new(cli.op_bin.clone());
 
     match &cli.command {
-        Commands::List { bundles } => cmd_list(cli, *bundles, out),
-        Commands::Keys { target } => {
-            let result = inspect_keys(target, &cli.repo, &cli.policy)?;
-            if cli.json {
-                write_json(out, &result)?;
-            } else {
-                for key in result.keys {
-                    write_line(out, &key)?;
-                }
-            }
-            Ok(ExitCode::SUCCESS)
+        Commands::Init {
+            mode,
+            op_ref,
+            key_file,
+            force,
+        } => {
+            let args = InitCmdArgs {
+                mode: *mode,
+                op_ref: op_ref.as_ref(),
+                key_file: key_file.as_deref(),
+                force: *force,
+            };
+            cmd_init(cli, &sops, &op, args, out, err_out)
         }
+        Commands::List { bundles } => cmd_list(cli, *bundles, out),
+        Commands::Keys { target } => cmd_keys(cli, target, out),
         Commands::Diff { left, right } => cmd_diff(cli, left, right, out),
         Commands::Set {
             bundle,
@@ -68,59 +118,41 @@ fn dispatch(
             stdin,
             raw,
         } => {
-            let keys = build_key_resolver(cli, &op)?;
-            let target = prepare_set_target(&cli.repo, bundle)?;
-            let value =
-                read_secret_input(value_file.as_deref(), *stdin, *raw, key.as_str(), err_out)?;
-            let outcome = set_secret_prepared(&sops, &keys, &target, key, &value)?;
-            emit_write_outcome(cli.json, &outcome, out)
+            let args = SetCmdArgs {
+                bundle,
+                key,
+                value_file: value_file.as_deref(),
+                stdin: *stdin,
+                raw: *raw,
+            };
+            cmd_set(cli, &sops, &op, args, out, err_out)
         }
         Commands::Unset {
             bundle,
             key,
             if_exists,
         } => {
-            let keys = build_key_resolver(cli, &op)?;
-            let mode = if *if_exists {
-                UnsetMode::IfExists
-            } else {
-                UnsetMode::RequirePresent
+            let args = UnsetCmdArgs {
+                bundle,
+                key,
+                if_exists: *if_exists,
             };
-            let outcome = unset_secret(&sops, &keys, &cli.repo, bundle, key, mode)?;
-            if cli.json {
-                write_json(out, &outcome)?;
-            } else {
-                let label = if outcome.removed { "removed" } else { "absent" };
-                write_line(out, &format!("{} {}: {label}", outcome.bundle, outcome.key))?;
-            }
-            Ok(ExitCode::SUCCESS)
+            cmd_unset(cli, &sops, &op, args, out, err_out)
         }
         Commands::ImportOp {
             bundle,
             key,
             reference,
         } => {
-            let keys = build_key_resolver(cli, &op)?;
-            let outcome = import_from_op(&sops, &op, &keys, &cli.repo, bundle, key, reference)?;
-            emit_write_outcome(cli.json, &outcome, out)
+            let args = ImportOpCmdArgs {
+                bundle,
+                key,
+                reference,
+            };
+            cmd_import_op(cli, &sops, &op, args, out, err_out)
         }
-        Commands::Deliver => {
-            let keys = build_key_resolver(cli, &op)?;
-            let stdin = io::stdin().lock();
-            let outcomes = deliver_from_reader(&sops, &keys, &cli.repo, stdin)?;
-            if cli.json {
-                write_json(out, &outcomes)?;
-            } else {
-                for entry in outcomes {
-                    write_line(
-                        out,
-                        &format!("{} {}: {}", entry.bundle, entry.key, entry.status),
-                    )?;
-                }
-            }
-            Ok(ExitCode::SUCCESS)
-        }
-        Commands::Rekey { paths } => cmd_rekey(cli, &sops, &op, paths, out),
+        Commands::Deliver => cmd_deliver(cli, &sops, &op, out),
+        Commands::Rekey { paths } => cmd_rekey(cli, &sops, &op, paths, out, err_out),
         Commands::Verify { paths } => cmd_verify(cli, paths, out),
         Commands::Keygen { op_vault, op_title } => cmd_keygen(cli, &op, op_vault, op_title, out),
         Commands::Check => cmd_check(cli, &sops, &op, out),
@@ -129,7 +161,15 @@ fn dispatch(
             bundles,
             only,
             command,
-        } => cmd_run(cli, &sops, &op, profiles.as_deref(), bundles, only, command),
+        } => {
+            let args = RunCmdArgs {
+                profiles: profiles.as_deref(),
+                bundles,
+                only,
+                command,
+            };
+            cmd_run(cli, &sops, &op, args, err_out)
+        }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(*shell, &mut cmd, "seal", out);
@@ -138,18 +178,509 @@ fn dispatch(
     }
 }
 
-fn build_key_resolver<'a>(cli: &Cli, op: &'a ProcessOp) -> Result<AgeKeyResolver<'a>, SealError> {
-    let seal_config = if cli.age_key_file.is_none() && cli.age_key_op_ref.is_none() {
+fn validate_explicit_key_flags(cli: &Cli) -> Result<(), SealError> {
+    if cli.age_key_file.is_some() && cli.age_key_op_ref.is_some() {
+        return Err(SealError::Config {
+            context: "resolving age key flags".to_owned(),
+            reason: "--age-key-file and --age-key-op-ref cannot be used together".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn build_key_resolver<'a>(
+    cli: &Cli,
+    op: &'a ProcessOp,
+    user_config_override: Option<UserConfig>,
+) -> Result<AgeKeyResolver<'a>, SealError> {
+    validate_explicit_key_flags(cli)?;
+    let has_explicit = cli.age_key_file.is_some() || cli.age_key_op_ref.is_some();
+    let seal_config = if has_explicit {
+        None
+    } else {
         SealConfig::load_optional(&cli.repo)?
+    };
+    let user_config = if has_explicit {
+        None
+    } else if let Some(cfg) = user_config_override {
+        Some(cfg)
+    } else if let Some(path) = resolve_user_config_path(cli.user_config.as_deref()) {
+        UserConfig::load_optional(&path)?
     } else {
         None
     };
+
     Ok(AgeKeyResolver::new(
         op,
-        cli.age_key_file.clone(),
-        cli.age_key_op_ref.clone(),
-        seal_config,
+        AgeKeySources {
+            explicit_file: cli.age_key_file.clone(),
+            explicit_op_ref: cli.age_key_op_ref.clone(),
+            seal_config,
+            user_config,
+            ambient: AmbientKeyAvailability::detect(),
+        },
     ))
+}
+
+fn with_key_resolver<T, F>(
+    cli: &Cli,
+    sops: &dyn SopsRunner,
+    op: &ProcessOp,
+    allow_init_prompt: bool,
+    err_out: &mut impl Write,
+    mut run: F,
+) -> Result<T, SealError>
+where
+    F: FnMut(&AgeKeyResolver<'_>) -> Result<T, SealError>,
+{
+    let keys = build_key_resolver(cli, op, None)?;
+    match run(&keys) {
+        Ok(value) => Ok(value),
+        Err(SealError::NotInitialized) if allow_init_prompt => {
+            let user_cfg = prompt_and_run_first_run_init(cli, sops, op, err_out)?;
+            let keys = build_key_resolver(cli, op, Some(user_cfg))?;
+            run(&keys)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn can_prompt_init(cli: &Cli) -> bool {
+    !cli.json && io::stdin().is_terminal() && io::stderr().is_terminal()
+}
+
+fn prompt_and_run_first_run_init(
+    cli: &Cli,
+    sops: &dyn SopsRunner,
+    op: &dyn OpRunner,
+    err_out: &mut impl Write,
+) -> Result<UserConfig, SealError> {
+    let mut stdin = io::stdin().lock();
+    if !prompt_confirm_init(&mut stdin, err_out)? {
+        return Err(SealError::NotInitialized);
+    }
+
+    let config_path = require_user_config_path(cli.user_config.as_deref())?;
+    let (config, outcome) = run_init_wizard(&mut stdin, err_out, sops, op, &config_path, false)?;
+    write_init_summary(err_out, &outcome)?;
+    Ok(config)
+}
+
+fn prompt_confirm_init(
+    reader: &mut impl BufRead,
+    err_out: &mut impl Write,
+) -> Result<bool, SealError> {
+    write!(
+        err_out,
+        "seal is not initialized on this machine. Run 'seal init' now? [Y/n] "
+    )
+    .map_err(|source| SealError::Io {
+        context: "writing first-run init prompt to stderr".to_owned(),
+        source,
+    })?;
+    err_out.flush().map_err(|source| SealError::Io {
+        context: "flushing first-run init prompt".to_owned(),
+        source,
+    })?;
+
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|source| SealError::Io {
+            context: "reading first-run init confirmation".to_owned(),
+            source,
+        })?;
+    if read == 0 {
+        return Ok(false);
+    }
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(answer.is_empty() || matches!(answer.as_str(), "y" | "yes"))
+}
+
+fn require_user_config_path(explicit: Option<&Path>) -> Result<PathBuf, SealError> {
+    resolve_user_config_path(explicit).ok_or_else(|| SealError::Config {
+        context: "resolving user config path".to_owned(),
+        reason: "HOME and XDG_CONFIG_HOME are unset; pass --user-config <path>".to_owned(),
+    })
+}
+
+fn cmd_init(
+    cli: &Cli,
+    sops: &dyn SopsRunner,
+    op: &dyn OpRunner,
+    args: InitCmdArgs<'_>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let config_path = require_user_config_path(cli.user_config.as_deref())?;
+
+    let outcome = if let Some(mode_arg) = args.mode {
+        let user_mode = UserConfigMode::from(mode_arg);
+        let config = build_noninteractive_user_config(user_mode, args.op_ref, args.key_file)?;
+        let options = InitOptions {
+            force: args.force,
+            op_available: user_mode == UserConfigMode::Op && op.version().is_ok(),
+            op_service_account_token_set: is_op_service_account_set(),
+        };
+        init_user_config(&config_path, &config, options)?
+    } else {
+        if args.op_ref.is_some() || args.key_file.is_some() {
+            return Err(SealError::Config {
+                context: "validating `seal init` flags".to_owned(),
+                reason: "--mode <op|file|ambient> is required when passing --op-ref or --key-file"
+                    .to_owned(),
+            });
+        }
+        if !can_prompt_init(cli) {
+            return Err(SealError::Config {
+                context: "running `seal init`".to_owned(),
+                reason: "--mode <op|file|ambient> is required in non-interactive or --json mode"
+                    .to_owned(),
+            });
+        }
+        let mut stdin = io::stdin().lock();
+        let (_, outcome) =
+            run_init_wizard(&mut stdin, err_out, sops, op, &config_path, args.force)?;
+        outcome
+    };
+
+    if cli.json {
+        write_json(out, &outcome)?;
+    } else {
+        write_init_summary(out, &outcome)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn build_noninteractive_user_config(
+    mode: UserConfigMode,
+    op_ref: Option<&OpReference>,
+    key_file: Option<&Path>,
+) -> Result<UserConfig, SealError> {
+    match mode {
+        UserConfigMode::Op => {
+            if key_file.is_some() {
+                return Err(SealError::Config {
+                    context: "validating `seal init` flags".to_owned(),
+                    reason: "--key-file is only valid with --mode file".to_owned(),
+                });
+            }
+            Ok(UserConfig::Op {
+                op_ref: op_ref.cloned(),
+            })
+        }
+        UserConfigMode::File => {
+            if op_ref.is_some() {
+                return Err(SealError::Config {
+                    context: "validating `seal init` flags".to_owned(),
+                    reason: "--op-ref is only valid with --mode op".to_owned(),
+                });
+            }
+            let Some(raw_path) = key_file else {
+                return Err(SealError::Config {
+                    context: "validating `seal init` flags".to_owned(),
+                    reason: "--key-file <path> is required with --mode file".to_owned(),
+                });
+            };
+            let Some(raw_str) = raw_path.to_str() else {
+                return Err(SealError::Config {
+                    context: "validating `seal init` flags".to_owned(),
+                    reason: "--key-file path must be valid UTF-8".to_owned(),
+                });
+            };
+            let expanded = expand_age_key_file_path(raw_str)?;
+            Ok(UserConfig::File {
+                age_key_file: expanded,
+            })
+        }
+        UserConfigMode::Ambient => {
+            if op_ref.is_some() {
+                return Err(SealError::Config {
+                    context: "validating `seal init` flags".to_owned(),
+                    reason: "--op-ref is only valid with --mode op".to_owned(),
+                });
+            }
+            if key_file.is_some() {
+                return Err(SealError::Config {
+                    context: "validating `seal init` flags".to_owned(),
+                    reason: "--key-file is only valid with --mode file".to_owned(),
+                });
+            }
+            Ok(UserConfig::Ambient)
+        }
+    }
+}
+
+fn preflight_init_target(
+    reader: &mut impl BufRead,
+    err_out: &mut impl Write,
+    config_path: &Path,
+    force: bool,
+) -> Result<bool, SealError> {
+    match fs::symlink_metadata(config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SealError::SymlinkDisallowed {
+                    path: config_path.to_path_buf(),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(SealError::NotARegularFile {
+                    path: config_path.to_path_buf(),
+                });
+            }
+            if force {
+                return Ok(true);
+            }
+            let prompt = format!(
+                "User config already exists at {}. Overwrite? [y/N] ",
+                config_path.display()
+            );
+            let reply = prompt_line(reader, err_out, &prompt)?;
+            if matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                Ok(true)
+            } else {
+                Err(SealError::ConfigAlreadyExists {
+                    path: config_path.to_path_buf(),
+                })
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(force),
+        Err(source) => Err(SealError::Io {
+            context: format!("inspecting {}", config_path.display()),
+            source,
+        }),
+    }
+}
+
+fn run_init_wizard(
+    reader: &mut impl BufRead,
+    err_out: &mut impl Write,
+    sops: &dyn SopsRunner,
+    op: &dyn OpRunner,
+    config_path: &Path,
+    force: bool,
+) -> Result<(UserConfig, InitOutcome), SealError> {
+    let allow_overwrite = preflight_init_target(reader, err_out, config_path, force)?;
+
+    let sops_ver = sops.version().ok();
+    let op_ver = op.version().ok();
+    let sops_label = sops_ver.as_deref().unwrap_or("missing");
+    let op_label = op_ver.as_deref().unwrap_or("missing");
+    write_err_line(
+        err_out,
+        &format!("Detected tools: sops ({sops_label}), op ({op_label})"),
+    )?;
+
+    let mode = loop {
+        let raw = prompt_line(
+            reader,
+            err_out,
+            "Choose age key mode [1=op (default), 2=file, 3=ambient]: ",
+        )?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "op" => break UserConfigMode::Op,
+            "2" | "file" => break UserConfigMode::File,
+            "3" | "ambient" => break UserConfigMode::Ambient,
+            _ => write_err_line(err_out, "Invalid choice; enter 1/op, 2/file, or 3/ambient.")?,
+        }
+    };
+
+    let config = match mode {
+        UserConfigMode::Op => loop {
+            let raw = prompt_line(
+                reader,
+                err_out,
+                "Default 1Password op:// reference (optional, press Enter to use repo .seal.toml): ",
+            )?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                break UserConfig::Op { op_ref: None };
+            }
+            match OpReference::parse(trimmed) {
+                Ok(parsed) => {
+                    break UserConfig::Op {
+                        op_ref: Some(parsed),
+                    };
+                }
+                Err(err) => write_err_line(err_out, &format!("Invalid reference: {err}"))?,
+            }
+        },
+        UserConfigMode::File => loop {
+            let raw = prompt_line(
+                reader,
+                err_out,
+                "Path to age private key file (e.g. ~/.config/sops/age/keys.txt): ",
+            )?;
+            match expand_age_key_file_path(&raw) {
+                Ok(expanded) => {
+                    break UserConfig::File {
+                        age_key_file: expanded,
+                    };
+                }
+                Err(err) => write_err_line(err_out, &format!("Invalid path: {err}"))?,
+            }
+        },
+        UserConfigMode::Ambient => UserConfig::Ambient,
+    };
+
+    let options = InitOptions {
+        force: allow_overwrite,
+        op_available: op_ver.is_some(),
+        op_service_account_token_set: is_op_service_account_set(),
+    };
+    let outcome = init_user_config(config_path, &config, options)?;
+    Ok((config, outcome))
+}
+
+fn prompt_line(
+    reader: &mut impl BufRead,
+    err_out: &mut impl Write,
+    prompt: &str,
+) -> Result<String, SealError> {
+    write!(err_out, "{prompt}").map_err(|source| SealError::Io {
+        context: "writing prompt to stderr".to_owned(),
+        source,
+    })?;
+    err_out.flush().map_err(|source| SealError::Io {
+        context: "flushing stderr prompt".to_owned(),
+        source,
+    })?;
+    let mut line = String::new();
+    let bytes = reader
+        .read_line(&mut line)
+        .map_err(|source| SealError::Io {
+            context: "reading interactive response".to_owned(),
+            source,
+        })?;
+    if bytes == 0 {
+        return Err(SealError::Config {
+            context: "reading interactive input".to_owned(),
+            reason: "unexpected EOF while prompting".to_owned(),
+        });
+    }
+    Ok(line)
+}
+
+fn write_init_summary(out: &mut impl Write, outcome: &InitOutcome) -> Result<(), SealError> {
+    write_line(
+        out,
+        &format!(
+            "initialized\t{}\t(mode={})",
+            outcome.path.display(),
+            outcome.mode
+        ),
+    )?;
+    if let Some(op_ref) = &outcome.op_ref {
+        write_line(out, &format!("op_ref\t{op_ref}"))?;
+    }
+    if let Some(age_key_file) = &outcome.age_key_file {
+        write_line(out, &format!("age_key_file\t{}", age_key_file.display()))?;
+    }
+    for step in &outcome.next_steps {
+        write_line(out, &format!("next\t{step}"))?;
+    }
+    Ok(())
+}
+
+fn is_op_service_account_set() -> bool {
+    env::var_os("OP_SERVICE_ACCOUNT_TOKEN").is_some_and(|value| !value.is_empty())
+}
+
+fn cmd_set(
+    cli: &Cli,
+    sops: &ProcessSops,
+    op: &ProcessOp,
+    args: SetCmdArgs<'_>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    // Never read an interactive init prompt from stdin when `--stdin` is active,
+    // even inside a PTY, so secret payload bytes are never consumed as prompt input.
+    let allow_prompt = can_prompt_init(cli) && !args.stdin;
+    let target = with_key_resolver(cli, sops, op, allow_prompt, err_out, |keys| {
+        prepare_set_target(sops, keys, &cli.repo, args.bundle)
+    })?;
+    let value = read_secret_input(
+        args.value_file,
+        args.stdin,
+        args.raw,
+        args.key.as_str(),
+        err_out,
+    )?;
+    let outcome = set_secret_prepared(sops, target, args.key, &value)?;
+    emit_write_outcome(cli.json, &outcome, out)
+}
+
+fn cmd_unset(
+    cli: &Cli,
+    sops: &ProcessSops,
+    op: &ProcessOp,
+    args: UnsetCmdArgs<'_>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let mode = if args.if_exists {
+        UnsetMode::IfExists
+    } else {
+        UnsetMode::RequirePresent
+    };
+    let outcome = with_key_resolver(cli, sops, op, can_prompt_init(cli), err_out, |keys| {
+        unset_secret(sops, keys, &cli.repo, args.bundle, args.key, mode)
+    })?;
+    if cli.json {
+        write_json(out, &outcome)?;
+    } else {
+        let label = if outcome.removed { "removed" } else { "absent" };
+        write_line(out, &format!("{} {}: {label}", outcome.bundle, outcome.key))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_import_op(
+    cli: &Cli,
+    sops: &ProcessSops,
+    op: &ProcessOp,
+    args: ImportOpCmdArgs<'_>,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let outcome = with_key_resolver(cli, sops, op, can_prompt_init(cli), err_out, |keys| {
+        import_from_op(
+            sops,
+            op,
+            keys,
+            &cli.repo,
+            args.bundle,
+            args.key,
+            args.reference,
+        )
+    })?;
+    emit_write_outcome(cli.json, &outcome, out)
+}
+
+fn cmd_deliver(
+    cli: &Cli,
+    sops: &ProcessSops,
+    op: &ProcessOp,
+    out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    // `deliver` always reads secret JSON from stdin and therefore never reads
+    // interactive prompts from stdin.
+    let keys = build_key_resolver(cli, op, None)?;
+    let stdin = io::stdin().lock();
+    let outcomes = deliver_from_reader(sops, &keys, &cli.repo, stdin)?;
+    if cli.json {
+        write_json(out, &outcomes)?;
+    } else {
+        for entry in outcomes {
+            write_line(
+                out,
+                &format!("{} {}: {}", entry.bundle, entry.key, entry.status),
+            )?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn emit_write_outcome(
@@ -164,6 +695,18 @@ fn emit_write_outcome(
             out,
             &format!("{} {}: {}", outcome.bundle, outcome.key, outcome.status),
         )?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_keys(cli: &Cli, target: &str, out: &mut impl Write) -> Result<ExitCode, SealError> {
+    let result = inspect_keys(target, &cli.repo, &cli.policy)?;
+    if cli.json {
+        write_json(out, &result)?;
+    } else {
+        for key in result.keys {
+            write_line(out, &key)?;
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -246,9 +789,11 @@ fn cmd_rekey(
     op: &ProcessOp,
     paths: &[PathBuf],
     out: &mut impl Write,
+    err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
-    let keys = build_key_resolver(cli, op)?;
-    let outcomes = rekey_bundles(sops, &keys, &cli.repo, paths)?;
+    let outcomes = with_key_resolver(cli, sops, op, can_prompt_init(cli), err_out, |keys| {
+        rekey_bundles(sops, keys, &cli.repo, paths)
+    })?;
     if cli.json {
         write_json(out, &outcomes)?;
     } else {
@@ -349,6 +894,7 @@ fn cmd_check(
     op: &ProcessOp,
     out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
+    validate_explicit_key_flags(cli)?;
     let explicit_flag = if cli.age_key_file.is_some() {
         ExplicitAgeKeyFlag::File
     } else if cli.age_key_op_ref.is_some() {
@@ -356,7 +902,7 @@ fn cmd_check(
     } else {
         ExplicitAgeKeyFlag::None
     };
-    let doctor_env = DoctorEnv::from_process(explicit_flag);
+    let doctor_env = DoctorEnv::from_process(explicit_flag, cli.user_config.as_deref());
     let report = doctor(sops, op, &cli.repo, &cli.policy, &doctor_env);
     if cli.json {
         write_json(out, &report)?;
@@ -373,6 +919,17 @@ fn cmd_check(
             "unset"
         };
         write_line(out, &format!("op-service-account\t{sa_state}"))?;
+        let user_cfg_detail = if !report.user_config.present {
+            "not initialized".to_owned()
+        } else if let Some(mode) = report.user_config.mode {
+            format!("ok\t{mode}")
+        } else {
+            format!(
+                "error\t{}",
+                report.user_config.error.as_deref().unwrap_or("invalid")
+            )
+        };
+        write_line(out, &format!("user-config\t{user_cfg_detail}"))?;
         let cfg_detail = if report.sops_config.ok {
             format!("ok\t{} rule(s)", report.sops_config.creation_rules)
         } else {
@@ -421,36 +978,36 @@ fn cmd_run(
     cli: &Cli,
     sops: &ProcessSops,
     op: &ProcessOp,
-    profiles: Option<&str>,
-    bundles: &[PathBuf],
-    only: &[SecretName],
-    command: &[String],
+    args: RunCmdArgs<'_>,
+    err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
-    let code = if let Some(profiles_csv) = profiles {
+    let code = if let Some(profiles_csv) = args.profiles {
         execute(
             RunTarget::Broker {
                 policy_path: &cli.policy,
                 broker_path: &cli.broker,
                 profiles_csv,
             },
-            command,
+            args.command,
         )?
     } else {
-        let resolved_bundles: Vec<PathBuf> = bundles
+        let resolved_bundles: Vec<PathBuf> = args
+            .bundles
             .iter()
             .map(|bundle| resolve_bundle_input(bundle, &cli.repo))
             .collect::<Result<Vec<_>, _>>()?;
-        let keys = build_key_resolver(cli, op)?;
-        execute(
-            RunTarget::Local {
-                sops,
-                keys: &keys,
-                repo_root: Some(&cli.repo),
-                bundles: &resolved_bundles,
-                only,
-            },
-            command,
-        )?
+        with_key_resolver(cli, sops, op, can_prompt_init(cli), err_out, |keys| {
+            execute(
+                RunTarget::Local {
+                    sops,
+                    keys,
+                    repo_root: Some(&cli.repo),
+                    bundles: &resolved_bundles,
+                    only: args.only,
+                },
+                args.command,
+            )
+        })?
     };
 
     let exit = u8::try_from(code).unwrap_or(1);
@@ -510,10 +1067,218 @@ fn write_line(out: &mut impl Write, line: &str) -> Result<(), SealError> {
     })
 }
 
+fn write_err_line(err_out: &mut impl Write, line: &str) -> Result<(), SealError> {
+    writeln!(err_out, "{line}").map_err(|source| SealError::Io {
+        context: "writing stderr".to_owned(),
+        source,
+    })
+}
+
 fn write_json(out: &mut impl Write, value: &impl serde::Serialize) -> Result<(), SealError> {
     let serialized = serde_json::to_string_pretty(value).map_err(|err| SealError::Json {
         context: "serializing JSON output".to_owned(),
         reason: format!("serialization failed ({:?})", err.classify()),
     })?;
     write_line(out, &serialized)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use clap::CommandFactory;
+    use seal::config::{ResolvedAgeKey, UserConfig};
+    use seal::error::SealError;
+    use seal::model::{
+        BundleFormat, OpItemSegment, OpReference, SecretName, SecretValue, UserConfigMode,
+    };
+    use seal::onepassword::OpRunner;
+    use seal::sops::SopsRunner;
+    use tempfile::TempDir;
+
+    use super::{Cli, prompt_confirm_init, run_init_wizard};
+
+    struct StubSops;
+    impl SopsRunner for StubSops {
+        fn decrypt_map(
+            &self,
+            _: &Path,
+            _: BundleFormat,
+            _: &ResolvedAgeKey,
+        ) -> Result<BTreeMap<String, SecretValue>, SealError> {
+            Ok(BTreeMap::new())
+        }
+        fn encrypt_new(
+            &self,
+            _: &Path,
+            _: &str,
+            _: BundleFormat,
+            _: &BTreeMap<SecretName, SecretValue>,
+        ) -> Result<String, SealError> {
+            Ok(String::new())
+        }
+        fn set_key(
+            &self,
+            _: &Path,
+            _: &str,
+            _: BundleFormat,
+            _: &SecretName,
+            _: &SecretValue,
+            _: &ResolvedAgeKey,
+        ) -> Result<(), SealError> {
+            Ok(())
+        }
+        fn unset_key(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &SecretName,
+            _: &ResolvedAgeKey,
+        ) -> Result<(), SealError> {
+            Ok(())
+        }
+        fn update_keys(&self, _: &Path, _: &str, _: &ResolvedAgeKey) -> Result<(), SealError> {
+            Ok(())
+        }
+        fn version(&self) -> Result<String, SealError> {
+            Ok("sops 3.13.3".to_owned())
+        }
+    }
+
+    struct StubOp;
+    impl OpRunner for StubOp {
+        fn read_secret(&self, _: &OpReference) -> Result<SecretValue, SealError> {
+            SecretValue::try_new("stub".to_owned())
+        }
+        fn create_age_key_item(
+            &self,
+            _: &OpItemSegment,
+            _: &OpItemSegment,
+            _: &str,
+            _: &SecretValue,
+        ) -> Result<OpReference, SealError> {
+            OpReference::parse("op://v/i/f")
+        }
+        fn version(&self) -> Result<String, SealError> {
+            Ok("2.30.0".to_owned())
+        }
+    }
+
+    #[test]
+    fn clap_cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn prompt_confirm_init_defaults_yes_and_respects_decline() {
+        let mut err_buf = Vec::new();
+        assert!(prompt_confirm_init(&mut Cursor::new("\n"), &mut err_buf).unwrap());
+        assert_eq!(
+            String::from_utf8(err_buf).unwrap(),
+            "seal is not initialized on this machine. Run 'seal init' now? [Y/n] "
+        );
+
+        assert!(prompt_confirm_init(&mut Cursor::new("y\n"), &mut Vec::new()).unwrap());
+        assert!(prompt_confirm_init(&mut Cursor::new("YES\n"), &mut Vec::new()).unwrap());
+        assert!(!prompt_confirm_init(&mut Cursor::new("n\n"), &mut Vec::new()).unwrap());
+        assert!(!prompt_confirm_init(&mut Cursor::new(""), &mut Vec::new()).unwrap());
+    }
+
+    #[test]
+    fn interactive_init_wizard_writes_config_and_handles_overwrite_confirmation() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("seal/config.toml");
+
+        // 1. Default mode (`op`) with optional op_ref, after one invalid mode retry.
+        let mut err_buf = Vec::new();
+        let (cfg, outcome) = run_init_wizard(
+            &mut Cursor::new("invalid\n\nop://Platform/dev-age-key/private key\n"),
+            &mut err_buf,
+            &StubSops,
+            &StubOp,
+            &cfg_path,
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.mode(), UserConfigMode::Op);
+        assert_eq!(outcome.mode, UserConfigMode::Op);
+        assert!(String::from_utf8(err_buf).unwrap().contains("sops 3.13.3"));
+        assert_eq!(UserConfig::load_optional(&cfg_path).unwrap(), Some(cfg));
+
+        // 2. Existing config refuses overwrite when user answers 'n'.
+        let declined = run_init_wizard(
+            &mut Cursor::new("n\n"),
+            &mut Vec::new(),
+            &StubSops,
+            &StubOp,
+            &cfg_path,
+            false,
+        );
+        assert!(matches!(
+            declined,
+            Err(SealError::ConfigAlreadyExists { .. })
+        ));
+
+        // 3. Existing config overwrites cleanly to `file` mode when user confirms 'y'.
+        let key_path = dir.path().join("age.key");
+        let input = format!("y\n2\n{}\n", key_path.display());
+        let (cfg2, outcome2) = run_init_wizard(
+            &mut Cursor::new(input),
+            &mut Vec::new(),
+            &StubSops,
+            &StubOp,
+            &cfg_path,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg2,
+            UserConfig::File {
+                age_key_file: key_path
+            }
+        );
+        assert_eq!(outcome2.mode, UserConfigMode::File);
+        assert_eq!(UserConfig::load_optional(&cfg_path).unwrap(), Some(cfg2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_init_wizard_rejects_symlink_and_directory_before_prompting() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target.toml");
+        fs::write(&target, "mode = \"ambient\"\n").unwrap();
+        let link = dir.path().join("link.toml");
+        symlink(&target, &link).unwrap();
+
+        let mut err_buf = Vec::new();
+        let sym_err = run_init_wizard(
+            &mut Cursor::new(""),
+            &mut err_buf,
+            &StubSops,
+            &StubOp,
+            &link,
+            true,
+        );
+        assert!(matches!(sym_err, Err(SealError::SymlinkDisallowed { .. })));
+        assert!(err_buf.is_empty(), "must fail before writing any prompt");
+
+        let sub_dir = dir.path().join("a-directory");
+        fs::create_dir(&sub_dir).unwrap();
+        let mut err_buf2 = Vec::new();
+        let dir_err = run_init_wizard(
+            &mut Cursor::new(""),
+            &mut err_buf2,
+            &StubSops,
+            &StubOp,
+            &sub_dir,
+            false,
+        );
+        assert!(matches!(dir_err, Err(SealError::NotARegularFile { .. })));
+        assert!(err_buf2.is_empty(), "must fail before writing any prompt");
+    }
 }

@@ -2,11 +2,32 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
-use seal::model::{OpItemSegment, OpReference, SecretName};
+use seal::model::{OpItemSegment, OpReference, SecretName, UserConfigMode};
 use seal::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH};
+
+/// CLI value-enum wrapper for [`UserConfigMode`] (keeps `libseal` free of `clap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum InitModeArg {
+    /// Resolve `age` keys via 1Password (`op`) and `.seal.toml`.
+    Op,
+    /// Use an explicit local `age` private key file.
+    File,
+    /// Delegate to ambient `SOPS_AGE_KEY*` env vars or default SOPS `keys.txt`.
+    Ambient,
+}
+
+impl From<InitModeArg> for UserConfigMode {
+    fn from(value: InitModeArg) -> Self {
+        match value {
+            InitModeArg::Op => Self::Op,
+            InitModeArg::File => Self::File,
+            InitModeArg::Ambient => Self::Ambient,
+        }
+    }
+}
 
 /// Agent-safe CLI for SOPS + age secrets, 1Password sealing, and scoped runtime injection.
 #[derive(Debug, Parser)]
@@ -51,13 +72,12 @@ pub struct Cli {
     pub age_key_file: Option<PathBuf>,
 
     /// Optional explicit 1Password `op://` reference for the `age` private key.
-    #[arg(
-        long,
-        global = true,
-        env = "SEAL_AGE_KEY_OP_REF",
-        conflicts_with = "age_key_file"
-    )]
+    #[arg(long, global = true, env = "SEAL_AGE_KEY_OP_REF")]
     pub age_key_op_ref: Option<OpReference>,
+
+    /// Path to user-level `seal` config file (overrides `~/.config/seal/config.toml`).
+    #[arg(long = "user-config", global = true, env = "SEAL_CONFIG")]
+    pub user_config: Option<PathBuf>,
 
     /// Subcommand to execute.
     #[command(subcommand)]
@@ -67,6 +87,25 @@ pub struct Cli {
 /// Supported `seal` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Initialize user-level `seal` preferences in `~/.config/seal/config.toml`.
+    Init {
+        /// Key resolution mode (`op`, `file`, or `ambient`). Omit on a TTY for interactive setup.
+        #[arg(long, value_enum)]
+        mode: Option<InitModeArg>,
+
+        /// Optional default 1Password `op://` reference (only valid with `--mode op`).
+        #[arg(long = "op-ref", value_name = "OP_REF")]
+        op_ref: Option<OpReference>,
+
+        /// Path to local `age` private key file (required with `--mode file`).
+        #[arg(long = "key-file", value_name = "PATH")]
+        key_file: Option<PathBuf>,
+
+        /// Overwrite an existing user config without prompting.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// List broker profiles (from host policy) or SOPS bundles (in a repository).
     List {
         /// List SOPS bundles under `--repo` instead of host broker profiles.

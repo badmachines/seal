@@ -9,17 +9,20 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bech32::{Bech32, Checksum, Hrp};
-use seal::config::{AgeKeyResolver, ResolvedAgeKey, SealConfig};
+use seal::config::{
+    AgeKeyResolver, AgeKeySources, AmbientKeyAvailability, ResolvedAgeKey, SealConfig, UserConfig,
+};
 use seal::error::SealError;
 use seal::model::{
     BundleFormat, OpItemSegment, OpReference, RekeyStatus, SecretName, SecretValue, UnsetMode,
-    WriteStatus,
+    UserConfigMode, WriteStatus,
 };
 use seal::onepassword::{OP_AGE_PRIVATE_KEY_FIELD, OpRunner};
 use seal::ops::{
-    AmbientSopsKeyEnv, DoctorEnv, ExplicitAgeKeyFlag, deliver_from_reader, diff_keys,
-    doctor_with_age_probe, filter_secrets, import_from_op, inspect_keys, keygen_to_op,
-    list_bundles, merge_local_bundles, rekey_bundles, set_secret, unset_secret, verify_bundles,
+    AmbientSopsKeyEnv, DoctorEnv, ExplicitAgeKeyFlag, SetTargetState, deliver_from_reader,
+    diff_keys, doctor_with_age_probe, filter_secrets, import_from_op, inspect_keys, keygen_to_op,
+    list_bundles, merge_local_bundles, prepare_set_target, rekey_bundles, set_secret,
+    set_secret_prepared, unset_secret, verify_bundles,
 };
 use seal::policy::{BrokerPolicy, SopsConfig};
 use seal::sops::{SopsRunner, inspect_bundle_metadata};
@@ -389,6 +392,7 @@ struct MockSops {
     set_calls: Mutex<Vec<(String, String)>>,
     update_keys_calls: Mutex<Vec<(String, ResolvedAgeKey)>>,
     decrypt_keys_seen: Mutex<Vec<ResolvedAgeKey>>,
+    decrypt_error: Option<String>,
 }
 
 impl MockSops {
@@ -398,6 +402,17 @@ impl MockSops {
             set_calls: Mutex::new(Vec::new()),
             update_keys_calls: Mutex::new(Vec::new()),
             decrypt_keys_seen: Mutex::new(Vec::new()),
+            decrypt_error: None,
+        }
+    }
+
+    fn failing_decrypt(stderr: &str) -> Self {
+        Self {
+            store: Mutex::new(BTreeMap::new()),
+            set_calls: Mutex::new(Vec::new()),
+            update_keys_calls: Mutex::new(Vec::new()),
+            decrypt_keys_seen: Mutex::new(Vec::new()),
+            decrypt_error: Some(stderr.to_owned()),
         }
     }
 }
@@ -413,6 +428,13 @@ impl SopsRunner for MockSops {
             .lock()
             .expect("mock decrypt_keys_seen lock")
             .push(age_key.clone());
+        if let Some(stderr) = &self.decrypt_error {
+            return Err(SealError::ExternalCommandFailed {
+                program: "sops".to_owned(),
+                status: Some(128),
+                stderr: stderr.clone(),
+            });
+        }
         let store = self.store.lock().expect("mock store lock");
         let name = bundle
             .file_name()
@@ -585,9 +607,11 @@ op_ref = "{shared_ref_upper}"
     let op_file = MockOp::fixed("AGE-SECRET-KEY-SHOULD-NOT-BE-READ");
     let resolver_file = AgeKeyResolver::new(
         &op_file,
-        Some(PathBuf::from("/tmp/explicit.key")),
-        None,
-        Some(seal_cfg.clone()),
+        AgeKeySources {
+            explicit_file: Some(PathBuf::from("/tmp/explicit.key")),
+            seal_config: Some(seal_cfg.clone()),
+            ..AgeKeySources::default()
+        },
     );
     assert_eq!(
         resolver_file.resolve(Some("secrets/a.sops.json")).unwrap(),
@@ -609,9 +633,11 @@ op_ref = "{shared_ref_upper}"
     let op_override = MockOp::with_map(op_map.clone());
     let resolver_override = AgeKeyResolver::new(
         &op_override,
-        None,
-        Some(OpReference::parse(override_ref).unwrap()),
-        Some(seal_cfg.clone()),
+        AgeKeySources {
+            explicit_op_ref: Some(OpReference::parse(override_ref).unwrap()),
+            seal_config: Some(seal_cfg.clone()),
+            ..AgeKeySources::default()
+        },
     );
     let expected_override = ResolvedAgeKey::Inline(
         SecretValue::try_new("AGE-SECRET-KEY-OVERRIDE-VALUE".to_owned()).unwrap(),
@@ -631,9 +657,16 @@ op_ref = "{shared_ref_upper}"
     assert_eq!(op_override.reads(), 1);
     assert!(!format!("{resolver_override:?}").contains("AGE-SECRET-KEY-OVERRIDE-VALUE"));
 
-    // 3. Case-insensitive cache hit across two .seal.toml rules.
+    // 3. Case-insensitive cache hit across two .seal.toml rules, plus Tier 4 ambient fallback.
     let op_ci = MockOp::with_map(op_map);
-    let resolver_ci = AgeKeyResolver::new(&op_ci, None, None, Some(seal_cfg));
+    let resolver_ci = AgeKeyResolver::new(
+        &op_ci,
+        AgeKeySources {
+            seal_config: Some(seal_cfg),
+            ambient: AmbientKeyAvailability::Available,
+            ..AgeKeySources::default()
+        },
+    );
     let _ = resolver_ci.resolve(Some("secrets/a.sops.json")).unwrap();
     let _ = resolver_ci.resolve(Some("secrets/b.sops.json")).unwrap();
     assert_eq!(op_ci.reads(), 1);
@@ -641,6 +674,67 @@ op_ref = "{shared_ref_upper}"
         resolver_ci.resolve(Some("other/x.sops.json")).unwrap(),
         ResolvedAgeKey::Ambient
     );
+}
+
+#[test]
+fn age_key_resolver_user_config_and_not_initialized() {
+    let shared_ref = "op://platform/shared-age-key/private key";
+    let seal_cfg = SealConfig::parse(&format!(
+        "[[keys]]\npath_regex = \"^secrets/a\\\\.sops\\\\.json$\"\nop_ref = \"{shared_ref}\"\n"
+    ))
+    .unwrap();
+    let op_map = BTreeMap::from([(
+        shared_ref.to_owned(),
+        "AGE-SECRET-KEY-SHARED-VALUE".to_owned(),
+    )]);
+    let op_user = MockOp::with_map(op_map);
+
+    // Tier 3 user config sits between .seal.toml (Tier 2) and ambient (Tier 4).
+    let resolver_user_file = AgeKeyResolver::new(
+        &op_user,
+        AgeKeySources {
+            seal_config: Some(seal_cfg),
+            user_config: Some(UserConfig::File {
+                age_key_file: PathBuf::from("/tmp/user.key"),
+            }),
+            ambient: AmbientKeyAvailability::Available,
+            ..AgeKeySources::default()
+        },
+    );
+    assert!(matches!(
+        resolver_user_file
+            .resolve(Some("secrets/a.sops.json"))
+            .unwrap(),
+        ResolvedAgeKey::Inline(_)
+    ));
+    assert_eq!(
+        resolver_user_file
+            .resolve(Some("other/x.sops.json"))
+            .unwrap(),
+        ResolvedAgeKey::File(PathBuf::from("/tmp/user.key"))
+    );
+
+    // Tier 3 user config in `op` mode without default op_ref is STRICT: returns
+    // an actionable Config error even when ambient SOPS keys exist.
+    let resolver_op_no_ref = AgeKeyResolver::new(
+        &op_user,
+        AgeKeySources {
+            user_config: Some(UserConfig::Op { op_ref: None }),
+            ambient: AmbientKeyAvailability::Available,
+            ..AgeKeySources::default()
+        },
+    );
+    assert!(matches!(
+        resolver_op_no_ref.resolve(Some("other/x.sops.json")),
+        Err(SealError::Config { .. })
+    ));
+
+    // Tier 5: nothing configured returns NotInitialized.
+    let resolver_uninit = AgeKeyResolver::new(&op_user, AgeKeySources::default());
+    assert!(matches!(
+        resolver_uninit.resolve(Some("other/x.sops.json")),
+        Err(SealError::NotInitialized)
+    ));
 }
 
 #[test]
@@ -691,7 +785,13 @@ fn multi_bundle_deliver_rekey_and_merge_cache_shared_op_ref() {
     // Multi-bundle deliver calls op.read_secret ONLY ONCE for shared op:// ref.
     let sops_deliver = MockSops::new(initial.clone());
     let op_deliver = MockOp::with_map(op_map.clone());
-    let keys_deliver = AgeKeyResolver::new(&op_deliver, None, None, Some(seal_cfg.clone()));
+    let keys_deliver = AgeKeyResolver::new(
+        &op_deliver,
+        AgeKeySources {
+            seal_config: Some(seal_cfg.clone()),
+            ..AgeKeySources::default()
+        },
+    );
     let deliveries = r#"{
       "secrets/a.sops.json": { "KEY_A": "new-a" },
       "secrets/b.sops.json": { "KEY_B": "new-b" }
@@ -704,7 +804,13 @@ fn multi_bundle_deliver_rekey_and_merge_cache_shared_op_ref() {
     // Multi-bundle rekey calls op.read_secret ONLY ONCE for shared op:// ref.
     let sops_rekey = MockSops::new(BTreeMap::new());
     let op_rekey = MockOp::with_map(op_map.clone());
-    let keys_rekey = AgeKeyResolver::new(&op_rekey, None, None, Some(seal_cfg.clone()));
+    let keys_rekey = AgeKeyResolver::new(
+        &op_rekey,
+        AgeKeySources {
+            seal_config: Some(seal_cfg.clone()),
+            ..AgeKeySources::default()
+        },
+    );
     let rekey_out = rekey_bundles(&sops_rekey, &keys_rekey, repo, &[]).unwrap();
     assert_eq!(rekey_out.len(), 2);
     assert!(rekey_out.iter().all(|r| r.status == RekeyStatus::Rekeyed));
@@ -713,7 +819,13 @@ fn multi_bundle_deliver_rekey_and_merge_cache_shared_op_ref() {
     // Multi-bundle merge_local_bundles calls op.read_secret ONLY ONCE for shared op:// ref.
     let sops_merge = MockSops::new(initial);
     let op_merge = MockOp::with_map(op_map);
-    let keys_merge = AgeKeyResolver::new(&op_merge, None, None, Some(seal_cfg));
+    let keys_merge = AgeKeyResolver::new(
+        &op_merge,
+        AgeKeySources {
+            seal_config: Some(seal_cfg),
+            ..AgeKeySources::default()
+        },
+    );
     let merged =
         merge_local_bundles(&sops_merge, &keys_merge, Some(repo), &[bundle_a, bundle_b]).unwrap();
     assert_eq!(merged.len(), 2);
@@ -757,7 +869,13 @@ fn rekey_bundles_prevalidates_deduplicates_and_rejects_escaping_paths() {
 
     let sops = MockSops::new(BTreeMap::new());
     let op = MockOp::fixed("unused");
-    let keys = AgeKeyResolver::new(&op, None, None, None);
+    let keys = AgeKeyResolver::new(
+        &op,
+        AgeKeySources {
+            ambient: AmbientKeyAvailability::Available,
+            ..AgeKeySources::default()
+        },
+    );
 
     // Bundle 2 lacks a creation rule -> bundle 1 must NOT be mutated.
     let err = rekey_bundles(
@@ -817,7 +935,13 @@ fn import_from_op_and_deliver_are_idempotent() {
 
     let sops = MockSops::new(initial);
     let op = MockOp::fixed("op-fetched-secret");
-    let keys = AgeKeyResolver::new(&op, None, None, None);
+    let keys = AgeKeyResolver::new(
+        &op,
+        AgeKeySources {
+            ambient: AmbientKeyAvailability::Available,
+            ..AgeKeySources::default()
+        },
+    );
 
     let outcome = import_from_op(
         &sops,
@@ -1216,7 +1340,9 @@ fn doctor_reports_key_source_seal_config_and_op_service_account_status() {
         Some("v1.4.0".to_owned())
     });
     assert!(report.ok);
-    assert_eq!(report.age_key_source, "default");
+    assert_eq!(report.age_key_source, "unconfigured");
+    assert!(!report.user_config.present);
+    assert!(report.user_config.ok);
     assert!(!report.op_service_account_token_set);
     assert!(!report.seal_config.present);
     assert!(report.seal_config.ok);
@@ -1224,6 +1350,36 @@ fn doctor_reports_key_source_seal_config_and_op_service_account_status() {
     assert!(report.sops_config.error.is_some());
     assert!(!report.broker_policy.ok);
     assert!(report.broker_policy.error.is_some());
+
+    // Default SOPS key file detection (Tier 4).
+    let default_key_env = DoctorEnv {
+        default_sops_key_file_exists: true,
+        ..DoctorEnv::default()
+    };
+    let report_default_key =
+        doctor_with_age_probe(&sops, &op, repo, &missing_policy, &default_key_env, || {
+            Some("v1.4.0".to_owned())
+        });
+    assert_eq!(report_default_key.age_key_source, "default-key-file");
+
+    // Valid user config (Tier 3) beats Tier 4 ambient env.
+    let user_cfg_path = dir.path().join("seal-user/config.toml");
+    UserConfig::Op { op_ref: None }
+        .write_atomic(&user_cfg_path, false)
+        .unwrap();
+    let user_cfg_env = DoctorEnv {
+        user_config_path: Some(user_cfg_path.clone()),
+        ambient_sops_key: AmbientSopsKeyEnv::File,
+        ..DoctorEnv::default()
+    };
+    let report_user_cfg =
+        doctor_with_age_probe(&sops, &op, repo, &missing_policy, &user_cfg_env, || {
+            Some("v1.4.0".to_owned())
+        });
+    assert!(report_user_cfg.user_config.present);
+    assert!(report_user_cfg.user_config.ok);
+    assert_eq!(report_user_cfg.user_config.mode, Some(UserConfigMode::Op));
+    assert_eq!(report_user_cfg.age_key_source, "user-config:op");
 
     fs::write(
         repo.join(".seal.toml"),
@@ -1238,6 +1394,8 @@ op_ref = "op://vault/item/private key"
     let sa_env = DoctorEnv {
         explicit_flag: ExplicitAgeKeyFlag::None,
         ambient_sops_key: AmbientSopsKeyEnv::File,
+        default_sops_key_file_exists: false,
+        user_config_path: Some(user_cfg_path.clone()),
         op_service_account_token_set: true,
     };
     let report_toml = doctor_with_age_probe(&sops, &op, repo, &missing_policy, &sa_env, || {
@@ -1259,8 +1417,10 @@ op_ref = "op://vault/item/private key"
     assert_eq!(report_op_ref.age_key_source, "--age-key-op-ref");
 
     fs::write(repo.join(".seal.toml"), "keys = [broken").unwrap();
+    fs::write(&user_cfg_path, "mode = \"broken\"\n").unwrap();
     let cmd_env = DoctorEnv {
         ambient_sops_key: AmbientSopsKeyEnv::Cmd,
+        user_config_path: Some(user_cfg_path),
         ..DoctorEnv::default()
     };
     let report_bad_toml =
@@ -1268,9 +1428,251 @@ op_ref = "op://vault/item/private key"
     assert!(report_bad_toml.seal_config.present);
     assert!(!report_bad_toml.seal_config.ok);
     assert!(report_bad_toml.seal_config.error.is_some());
+    assert!(report_bad_toml.user_config.present);
+    assert!(!report_bad_toml.user_config.ok);
+    assert!(report_bad_toml.user_config.error.is_some());
     assert_eq!(report_bad_toml.age_key_source, "env:SOPS_AGE_KEY_CMD");
 
     let _ = list_bundles(&dir.path().join("does-not-exist")).unwrap_err();
+}
+
+#[test]
+fn existing_bundle_set_and_import_fail_fast_before_op_read_and_decrypt_once() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    let recipient = gen_x25519_recipient();
+    fs::create_dir_all(repo.join("secrets")).unwrap();
+    fs::write(
+        repo.join(".sops.yaml"),
+        format!(
+            "creation_rules:\n  - path_regex: ^secrets/.*\\.sops\\.json$\n    age: {recipient}\n"
+        ),
+    )
+    .unwrap();
+    let existing_rel = PathBuf::from("secrets/existing.sops.json");
+    fs::write(repo.join(&existing_rel), r#"{"EXISTING":"ENC[mock]"}"#).unwrap();
+
+    // 1. Failing decrypt on an existing bundle fails BEFORE calling op.read_secret in import_from_op.
+    let failing_sops = MockSops::failing_decrypt("failed to load age identities");
+    let op_fail = MockOp::fixed("should-never-be-read");
+    let keys_ambient = AgeKeyResolver::new(
+        &op_fail,
+        AgeKeySources {
+            ambient: AmbientKeyAvailability::Available,
+            ..AgeKeySources::default()
+        },
+    );
+    let err = import_from_op(
+        &failing_sops,
+        &op_fail,
+        &keys_ambient,
+        repo,
+        &existing_rel,
+        &SecretName::parse("NEW_KEY").unwrap(),
+        &OpReference::parse("op://Vault/Item/cred").unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, SealError::ExternalCommandFailed { .. }));
+    assert_eq!(
+        op_fail.reads(),
+        0,
+        "op.read_secret must not be called when existing bundle decryption fails"
+    );
+    assert_eq!(failing_sops.decrypt_keys_seen.lock().unwrap().len(), 1);
+
+    // 2. Brand-new bundle requires ZERO private key and never fails with NotInitialized or calls decrypt_map/op.
+    let op_new = MockOp::fixed("should-not-resolve-age-key");
+    let keys_uninit = AgeKeyResolver::new(&op_new, AgeKeySources::default());
+    let new_rel = PathBuf::from("secrets/brand-new.sops.json");
+    let prepared_new = prepare_set_target(&failing_sops, &keys_uninit, repo, &new_rel).unwrap();
+    assert_eq!(prepared_new.state(), SetTargetState::New);
+    assert_eq!(failing_sops.decrypt_keys_seen.lock().unwrap().len(), 1);
+    assert_eq!(op_new.reads(), 0);
+    let created = set_secret_prepared(
+        &failing_sops,
+        prepared_new,
+        &SecretName::parse("API_KEY").unwrap(),
+        &SecretValue::try_new("fresh-secret".to_owned()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created.status, WriteStatus::Created);
+    assert_eq!(failing_sops.decrypt_keys_seen.lock().unwrap().len(), 1);
+    assert_eq!(op_new.reads(), 0);
+
+    // 3. Existing bundle decrypts ONCE during prepare_set_target and is NOT decrypted again in set_secret_prepared.
+    let initial = BTreeMap::from([(
+        "existing.sops.json".to_owned(),
+        BTreeMap::from([("EXISTING".to_owned(), "same-val".to_owned())]),
+    )]);
+    let sops_ok = MockSops::new(initial);
+    let keys_ok = AgeKeyResolver::new(
+        &op_new,
+        AgeKeySources {
+            ambient: AmbientKeyAvailability::Available,
+            ..AgeKeySources::default()
+        },
+    );
+
+    let prepared_same = prepare_set_target(&sops_ok, &keys_ok, repo, &existing_rel).unwrap();
+    assert_eq!(prepared_same.state(), SetTargetState::Existing);
+    assert_eq!(sops_ok.decrypt_keys_seen.lock().unwrap().len(), 1);
+    assert!(!format!("{prepared_same:?}").contains("same-val"));
+
+    let unchanged = set_secret_prepared(
+        &sops_ok,
+        prepared_same,
+        &SecretName::parse("EXISTING").unwrap(),
+        &SecretValue::try_new("same-val".to_owned()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unchanged.status, WriteStatus::Unchanged);
+    assert_eq!(sops_ok.decrypt_keys_seen.lock().unwrap().len(), 1);
+    assert!(sops_ok.set_calls.lock().unwrap().is_empty());
+
+    let prepared_change = prepare_set_target(&sops_ok, &keys_ok, repo, &existing_rel).unwrap();
+    assert_eq!(sops_ok.decrypt_keys_seen.lock().unwrap().len(), 2);
+    let written = set_secret_prepared(
+        &sops_ok,
+        prepared_change,
+        &SecretName::parse("EXISTING").unwrap(),
+        &SecretValue::try_new("rotated-val".to_owned()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written.status, WriteStatus::Written);
+    assert_eq!(sops_ok.decrypt_keys_seen.lock().unwrap().len(), 2);
+    assert_eq!(sops_ok.set_calls.lock().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn user_config_atomic_write_enforces_permissions_force_and_symlink_safety() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().unwrap();
+    let cfg_dir = dir.path().join("private-seal");
+    let cfg_path = cfg_dir.join("config.toml");
+
+    let cfg = UserConfig::Op {
+        op_ref: Some(OpReference::parse("op://Platform/age-key/private key").unwrap()),
+    };
+    cfg.write_atomic(&cfg_path, false).unwrap();
+
+    let dir_mode = fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
+    let file_mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "user config parent dir must be 0700");
+    assert_eq!(file_mode, 0o600, "user config file must be 0600");
+
+    // Refuses overwrite without force.
+    let err = UserConfig::Ambient
+        .write_atomic(&cfg_path, false)
+        .unwrap_err();
+    assert!(matches!(err, SealError::ConfigAlreadyExists { .. }));
+
+    // Overwrites cleanly with force.
+    UserConfig::Ambient.write_atomic(&cfg_path, true).unwrap();
+    assert_eq!(
+        UserConfig::load_optional(&cfg_path).unwrap(),
+        Some(UserConfig::Ambient)
+    );
+
+    // Rejects symlink even with force.
+    let link_path = dir.path().join("symlink.toml");
+    symlink(&cfg_path, &link_path).unwrap();
+    assert!(matches!(
+        UserConfig::Ambient.write_atomic(&link_path, true),
+        Err(SealError::SymlinkDisallowed { .. })
+    ));
+    assert!(matches!(
+        UserConfig::load_optional(&link_path),
+        Err(SealError::SymlinkDisallowed { .. })
+    ));
+
+    // Pre-existing parent directory permissions are never modified, while file stays 0600.
+    let existing_dir = dir.path().join("existing-shared");
+    fs::create_dir(&existing_dir).unwrap();
+    fs::set_permissions(&existing_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let existing_cfg = existing_dir.join("custom.toml");
+    UserConfig::Ambient
+        .write_atomic(&existing_cfg, false)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&existing_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "pre-existing parent directory permissions must not be mutated"
+    );
+    assert_eq!(
+        fs::metadata(&existing_cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Symlinked parent directory is rejected.
+    let link_dir = dir.path().join("link-dir");
+    symlink(&existing_dir, &link_dir).unwrap();
+    assert!(matches!(
+        UserConfig::Ambient.write_atomic(&link_dir.join("config.toml"), false),
+        Err(SealError::SymlinkDisallowed { .. })
+    ));
+}
+
+#[test]
+fn rekey_and_deliver_pre_resolve_keys_before_mutating_any_bundle() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join("secrets")).unwrap();
+
+    let key_expected = gen_x25519_recipient();
+    let key_stale = gen_x25519_recipient();
+    fs::write(
+        repo.join(".sops.yaml"),
+        format!(
+            "creation_rules:\n  - path_regex: ^secrets/.*\\.sops\\.json$\n    age: {key_expected}\n"
+        ),
+    )
+    .unwrap();
+    let drifted = format!(
+        r#"{{"K":"ENC[AES256_GCM,data:mock]","sops":{{"mac":"ENC[mock]","age":[{{"recipient":"{key_stale}"}}]}}}}"#
+    );
+    fs::write(repo.join("secrets/a.sops.json"), &drifted).unwrap();
+    fs::write(repo.join("secrets/b.sops.json"), &drifted).unwrap();
+
+    // Only `secrets/a.sops.json` matches `.seal.toml`; `secrets/b.sops.json` is unconfigured.
+    let seal_cfg = SealConfig::parse(
+        "[[keys]]\npath_regex = \"^secrets/a\\\\.sops\\\\.json$\"\nop_ref = \"op://vault/a/private key\"\n",
+    )
+    .unwrap();
+    let op = MockOp::fixed("AGE-SECRET-KEY-MOCK-A");
+    let keys = AgeKeyResolver::new(
+        &op,
+        AgeKeySources {
+            seal_config: Some(seal_cfg),
+            ..AgeKeySources::default()
+        },
+    );
+
+    let sops_rekey = MockSops::new(BTreeMap::new());
+    let rekey_err = rekey_bundles(&sops_rekey, &keys, repo, &[]).unwrap_err();
+    assert!(matches!(rekey_err, SealError::NotInitialized));
+    assert!(
+        sops_rekey.update_keys_calls.lock().unwrap().is_empty(),
+        "rekey must not mutate bundle A before bundle B fails key resolution"
+    );
+
+    let sops_deliver = MockSops::new(BTreeMap::new());
+    let deliveries = r#"{
+      "secrets/a.sops.json": { "K": "new-a" },
+      "secrets/b.sops.json": { "K": "new-b" }
+    }"#;
+    let deliver_err =
+        deliver_from_reader(&sops_deliver, &keys, repo, deliveries.as_bytes()).unwrap_err();
+    assert!(matches!(deliver_err, SealError::NotInitialized));
+    assert!(
+        sops_deliver.set_calls.lock().unwrap().is_empty(),
+        "deliver must not mutate bundle A before bundle B fails key resolution"
+    );
+    assert!(
+        sops_deliver.decrypt_keys_seen.lock().unwrap().is_empty(),
+        "deliver must not decrypt bundle A before bundle B fails key resolution"
+    );
 }
 
 #[cfg(unix)]
@@ -1295,7 +1697,7 @@ fn symlinked_repo_root_works_while_in_repo_symlinks_are_rejected() {
 
     let sops = MockSops::new(BTreeMap::new());
     let op = MockOp::fixed("unused");
-    let keys = AgeKeyResolver::new(&op, None, None, None);
+    let keys = AgeKeyResolver::new(&op, AgeKeySources::default());
 
     let created = set_secret(
         &sops,
@@ -1510,6 +1912,8 @@ exit 1
         extra_env: &[(&str, &str)],
     ) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_seal"));
+        let isolated_user_config = self.dir.path().join("isolated-user-config.toml");
+        cmd.env("SEAL_CONFIG", &isolated_user_config);
         cmd.args(["--repo", self.repo.to_str().expect("utf8 repo path")]);
         if with_key {
             cmd.args([
@@ -2352,4 +2756,534 @@ fn end_to_end_unset_and_tamper_detection() {
             .is_empty(),
         "verify failure should report details on stdout, not duplicate on stderr"
     );
+}
+
+#[test]
+fn end_to_end_set_existing_bundle_fails_before_reading_stdin_without_key() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let empty_home = TempDir::new().unwrap();
+    let empty_home_str = empty_home.path().to_str().unwrap();
+    let isolated_env = [
+        ("HOME", empty_home_str),
+        ("XDG_CONFIG_HOME", empty_home_str),
+    ];
+
+    // 1. Creating a brand-new bundle requires ZERO private key and ZERO initialization.
+    let created = fx.run_seal_with_env(
+        &[
+            "set",
+            "secrets/profiles/demo.sops.json",
+            "API_TOKEN",
+            "--stdin",
+        ],
+        Some(b"initial-secret-val\n"),
+        false,
+        &isolated_env,
+    );
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(String::from_utf8_lossy(&created.stdout).contains("created"));
+
+    // 2. Updating the existing bundle while unconfigured fails with NotInitialized
+    //    even with empty/no stdin (before reading stdin!).
+    let uninit_fail = fx.run_seal_with_env(
+        &[
+            "set",
+            "secrets/profiles/demo.sops.json",
+            "API_TOKEN",
+            "--stdin",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(!uninit_fail.status.success());
+    let uninit_stderr = String::from_utf8_lossy(&uninit_fail.stderr);
+    assert!(
+        uninit_stderr.contains("seal is not initialized"),
+        "expected NotInitialized error, got: {uninit_stderr}"
+    );
+    assert!(
+        !uninit_stderr.contains("must not be empty"),
+        "must fail before reading empty stdin, got: {uninit_stderr}"
+    );
+
+    // 3. With user config initialized to `ambient` (and no key file on disk),
+    //    `seal set` on the existing bundle fails inside `sops decrypt` BEFORE reading
+    //    empty stdin, and preserves the missing `keys.txt` path in sanitized stderr.
+    let user_cfg = empty_home.path().join("seal/config.toml");
+    let init_ambient = fx.run_seal_with_env(
+        &[
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "init",
+            "--mode",
+            "ambient",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(
+        init_ambient.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_ambient.stderr)
+    );
+
+    let missing_key_fail = fx.run_seal_with_env(
+        &[
+            "--user-config",
+            user_cfg.to_str().unwrap(),
+            "set",
+            "secrets/profiles/demo.sops.json",
+            "API_TOKEN",
+            "--stdin",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(!missing_key_fail.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_key_fail.stderr);
+    assert!(
+        !missing_stderr.contains("must not be empty"),
+        "must fail during sops decrypt before reading empty stdin, got: {missing_stderr}"
+    );
+    assert!(
+        missing_stderr.contains("keys.txt"),
+        "sanitized stderr should preserve missing key path, got: {missing_stderr}"
+    );
+}
+
+#[test]
+fn end_to_end_unconfigured_zero_decryption_and_not_initialized_guardrails() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let empty_home = TempDir::new().unwrap();
+    let empty_home_str = empty_home.path().to_str().unwrap();
+    let user_cfg = empty_home.path().join("seal/config.toml");
+    let user_cfg_str = user_cfg.to_str().unwrap();
+    let isolated_env = [
+        ("HOME", empty_home_str),
+        ("XDG_CONFIG_HOME", empty_home_str),
+        ("SEAL_CONFIG", user_cfg_str),
+    ];
+
+    assert!(
+        fx.run_seal_with_env(
+            &[
+                "set",
+                "secrets/profiles/demo.sops.json",
+                "API_TOKEN",
+                "--stdin",
+            ],
+            Some(b"init-e2e-secret"),
+            false,
+            &isolated_env,
+        )
+        .status
+        .success()
+    );
+
+    // Zero-decryption commands succeed while unconfigured.
+    for cmd_args in [
+        &["list", "--bundles"][..],
+        &["keys", "secrets/profiles/demo.sops.json"][..],
+        &["verify"][..],
+        &[
+            "diff",
+            "secrets/profiles/demo.sops.json",
+            "secrets/profiles/demo.sops.json",
+        ][..],
+        &["completions", "zsh"][..],
+    ] {
+        let out = fx.run_seal_with_env(cmd_args, None, false, &isolated_env);
+        assert!(
+            out.status.success(),
+            "zero-decryption command {cmd_args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // `seal check` reports not initialized + unconfigured.
+    let check_uninit = fx.run_seal_with_env(&["--json", "check"], None, false, &isolated_env);
+    assert!(check_uninit.status.success());
+    let check_json: serde_json::Value = serde_json::from_slice(&check_uninit.stdout).unwrap();
+    assert_eq!(check_json["user_config"]["present"], false);
+    assert_eq!(check_json["user_config"]["ok"], true);
+    assert_eq!(check_json["age_key_source"], "unconfigured");
+
+    let check_text = fx.run_seal_with_env(&["check"], None, false, &isolated_env);
+    assert!(check_text.status.success());
+    assert!(String::from_utf8_lossy(&check_text.stdout).contains("user-config\tnot initialized"));
+
+    // Decryption-requiring commands fail fast with NotInitialized on non-TTY.
+    let run_uninit = fx.run_seal_with_env(
+        &[
+            "run",
+            "--bundle",
+            "secrets/profiles/demo.sops.json",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(!run_uninit.status.success());
+    assert!(String::from_utf8_lossy(&run_uninit.stderr).contains("seal is not initialized"));
+
+    let deliver_uninit = fx.run_seal_with_env(
+        &["deliver"],
+        Some(br#"{"secrets/profiles/demo.sops.json":{"API_TOKEN":"x"}}"#),
+        false,
+        &isolated_env,
+    );
+    assert!(!deliver_uninit.status.success());
+    assert!(String::from_utf8_lossy(&deliver_uninit.stderr).contains("seal is not initialized"));
+
+    // Non-interactive `seal init` without `--mode` fails cleanly (never hangs).
+    let init_no_mode = fx.run_seal_with_env(&["init"], None, false, &isolated_env);
+    assert!(!init_no_mode.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn end_to_end_init_file_mode_permissions_and_check() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let empty_home = TempDir::new().unwrap();
+    let empty_home_str = empty_home.path().to_str().unwrap();
+    let user_cfg = empty_home.path().join("seal/config.toml");
+    let user_cfg_str = user_cfg.to_str().unwrap();
+    let isolated_env = [
+        ("HOME", empty_home_str),
+        ("XDG_CONFIG_HOME", empty_home_str),
+        ("SEAL_CONFIG", user_cfg_str),
+    ];
+
+    assert!(
+        fx.run_seal_with_env(
+            &[
+                "set",
+                "secrets/profiles/demo.sops.json",
+                "API_TOKEN",
+                "--stdin",
+            ],
+            Some(b"init-file-secret"),
+            false,
+            &isolated_env,
+        )
+        .status
+        .success()
+    );
+
+    let init_file = fx.run_seal_with_env(
+        &[
+            "--json",
+            "init",
+            "--mode",
+            "file",
+            "--key-file",
+            fx.key_file.to_str().unwrap(),
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(
+        init_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_file.stderr)
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init_file.stdout).unwrap();
+    assert_eq!(init_json["mode"], "file");
+    assert_eq!(
+        fs::metadata(user_cfg.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&user_cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Refuses overwrite without `--force`.
+    let init_dup = fx.run_seal_with_env(&["init", "--mode", "ambient"], None, false, &isolated_env);
+    assert!(!init_dup.status.success());
+    assert!(String::from_utf8_lossy(&init_dup.stderr).contains("--force"));
+
+    // `seal check` reports user-config ok (file) + user-config:file.
+    let check_file = fx.run_seal_with_env(&["check"], None, false, &isolated_env);
+    assert!(check_file.status.success());
+    let check_file_out = String::from_utf8_lossy(&check_file.stdout);
+    assert!(check_file_out.contains("user-config\tok\tfile"));
+    assert!(check_file_out.contains("age-key-source\tuser-config:file"));
+
+    let run_with_user_cfg = fx.run_seal_with_env(
+        &[
+            "run",
+            "--bundle",
+            "secrets/profiles/demo.sops.json",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(
+        run_with_user_cfg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_with_user_cfg.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run_with_user_cfg.stdout).contains("API_TOKEN=init-file-secret")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn end_to_end_init_op_mode_force_and_precedence() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let empty_home = TempDir::new().unwrap();
+    let empty_home_str = empty_home.path().to_str().unwrap();
+    let user_cfg = empty_home.path().join("seal/config.toml");
+    let user_cfg_str = user_cfg.to_str().unwrap();
+    let isolated_env = [
+        ("HOME", empty_home_str),
+        ("XDG_CONFIG_HOME", empty_home_str),
+        ("SEAL_CONFIG", user_cfg_str),
+    ];
+
+    let bundle = "secrets/profiles/demo.sops.json";
+    assert!(
+        fx.run_seal_with_env(
+            &["set", bundle, "API_TOKEN", "--stdin"],
+            Some(b"init-op-secret"),
+            false,
+            &isolated_env,
+        )
+        .status
+        .success()
+    );
+
+    // Rejects `--key-file` with `--mode op`.
+    let key_str = fx.key_file.to_str().unwrap();
+    let bad_combo = fx.run_seal_with_env(
+        &["init", "--mode", "op", "--key-file", key_str],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(!bad_combo.status.success());
+
+    // Ambient `SEAL_AGE_KEY_OP_REF` does NOT block `seal init --mode file --key-file`.
+    let op_ref = "op://Platform/demo-age-key/private key";
+    let env_with_op_ref = [
+        ("HOME", empty_home_str),
+        ("XDG_CONFIG_HOME", empty_home_str),
+        ("SEAL_CONFIG", user_cfg_str),
+        ("SEAL_AGE_KEY_OP_REF", op_ref),
+    ];
+    let init_file_under_op_env = fx.run_seal_with_env(
+        &["init", "--mode", "file", "--key-file", key_str],
+        None,
+        false,
+        &env_with_op_ref,
+    );
+    assert!(
+        init_file_under_op_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_file_under_op_env.stderr)
+    );
+
+    // Allows ambient `SEAL_AGE_KEY_FILE` when initializing `--mode op --force`.
+    let (mock_op, _, _) = fx.write_mock_op();
+    let mock_op_str = mock_op.to_str().unwrap();
+    let env_with_file = [
+        ("HOME", empty_home_str),
+        ("XDG_CONFIG_HOME", empty_home_str),
+        ("SEAL_CONFIG", user_cfg_str),
+        ("SEAL_AGE_KEY_FILE", key_str),
+    ];
+    let init_args = [
+        "--op-bin",
+        mock_op_str,
+        "init",
+        "--mode",
+        "op",
+        "--op-ref",
+        op_ref,
+        "--force",
+    ];
+    let init_op = fx.run_seal_with_env(&init_args, None, false, &env_with_file);
+    assert!(
+        init_op.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_op.stderr)
+    );
+    assert!(String::from_utf8_lossy(&init_op.stdout).contains("op signin"));
+
+    let run_args = [
+        "--op-bin",
+        mock_op_str,
+        "run",
+        "--bundle",
+        bundle,
+        "--",
+        "/usr/bin/env",
+    ];
+    let run_op_user_cfg = fx.run_seal_with_env(&run_args, None, false, &isolated_env);
+    assert!(
+        run_op_user_cfg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_op_user_cfg.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run_op_user_cfg.stdout).contains("API_TOKEN=init-op-secret"));
+}
+
+#[test]
+fn end_to_end_explicit_age_key_file_and_op_ref_conflict_on_decrypt() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let conflict = fx.run_seal(
+        &[
+            "--age-key-file",
+            fx.key_file.to_str().unwrap(),
+            "--age-key-op-ref",
+            "op://Platform/demo-age-key/private key",
+            "check",
+        ],
+        None,
+        false,
+    );
+    assert!(!conflict.status.success());
+    assert!(String::from_utf8_lossy(&conflict.stderr).contains("cannot be used together"));
+}
+
+#[cfg(unix)]
+#[test]
+fn end_to_end_unconfigured_unset_import_rekey_keygen_broker_and_bare_config_path() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let empty_home = TempDir::new().unwrap();
+    let empty_home_str = empty_home.path().to_str().unwrap();
+    let user_cfg = empty_home.path().join("seal/config.toml");
+    let isolated_env = [
+        ("HOME", empty_home_str),
+        ("XDG_CONFIG_HOME", empty_home_str),
+        ("SEAL_CONFIG", user_cfg.to_str().unwrap()),
+    ];
+    let bundle = "secrets/profiles/demo.sops.json";
+
+    assert!(
+        fx.run_seal_with_env(
+            &["set", bundle, "API_TOKEN", "--stdin"],
+            Some(b"secret-val"),
+            false,
+            &isolated_env,
+        )
+        .status
+        .success()
+    );
+
+    // `unset`, `import-op`, and `rekey` (on a drifted bundle) fail fast with NotInitialized.
+    let unset_uninit =
+        fx.run_seal_with_env(&["unset", bundle, "API_TOKEN"], None, false, &isolated_env);
+    assert!(!unset_uninit.status.success());
+    assert!(String::from_utf8_lossy(&unset_uninit.stderr).contains("seal is not initialized"));
+
+    let (mock_op, _, _) = fx.write_mock_op();
+    let mock_op_str = mock_op.to_str().unwrap();
+    let import_uninit = fx.run_seal_with_env(
+        &[
+            "--op-bin",
+            mock_op_str,
+            "import-op",
+            bundle,
+            "API_TOKEN",
+            "op://Vault/Item/field",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(!import_uninit.status.success());
+    assert!(String::from_utf8_lossy(&import_uninit.stderr).contains("seal is not initialized"));
+
+    let extra_pub = gen_x25519_recipient();
+    fs::write(
+        fx.repo.join(".sops.yaml"),
+        format!(
+            "creation_rules:\n  - path_regex: ^secrets/profiles/.*\\.sops\\.json$\n    age: {},{extra_pub}\n",
+            fx.public_key
+        ),
+    )
+    .unwrap();
+    let rekey_uninit = fx.run_seal_with_env(&["rekey"], None, false, &isolated_env);
+    assert!(!rekey_uninit.status.success());
+    assert!(String::from_utf8_lossy(&rekey_uninit.stderr).contains("seal is not initialized"));
+
+    // `keygen` and broker `run <profile>` NEVER fail with NotInitialized while unconfigured.
+    let keygen_ok = fx.run_seal_with_env(
+        &[
+            "--op-bin",
+            mock_op_str,
+            "keygen",
+            "--op-vault",
+            "Ops",
+            "--op-title",
+            "age-key",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(keygen_ok.status.success());
+
+    let broker_run = fx.run_seal_with_env(
+        &[
+            "--policy",
+            fx.dir.path().join("no-policy.json").to_str().unwrap(),
+            "run",
+            "demo",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        false,
+        &isolated_env,
+    );
+    assert!(!broker_run.status.success());
+    assert!(!String::from_utf8_lossy(&broker_run.stderr).contains("seal is not initialized"));
+
+    // Bare relative `--user-config seal.toml` writes cleanly into current directory.
+    let bare_out = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(empty_home.path())
+        .args(["--user-config", "seal.toml", "init", "--mode", "ambient"])
+        .output()
+        .unwrap();
+    assert!(
+        bare_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare_out.stderr)
+    );
+    assert!(empty_home.path().join("seal.toml").is_file());
 }

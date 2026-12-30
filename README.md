@@ -13,6 +13,11 @@ Agent-safe CLI for **SOPS + `age`** secrets, **1Password (`op`)** sealing, and s
 ## Commands
 
 ```sh
+# Initialize user-level key preferences (~/.config/seal/config.toml)
+seal init
+seal init --mode op --op-ref "op://Platform/sops-age-key/private key"
+seal init --mode file --key-file ~/.config/sops/age/keys.txt
+
 # List host broker profiles (/etc/sops-access/policy.json) or repo bundles
 seal list
 seal list --bundles --repo /path/to/repo
@@ -83,10 +88,13 @@ op_ref = "op://platform-staging/sops-age-key/private key"
 
 For any command that decrypts an existing bundle (`set`, `unset`, `import-op`, `deliver`, `rekey`, `run --bundle`):
 
-1. `--age-key-file` / `SEAL_AGE_KEY_FILE` (mutually exclusive with `--age-key-op-ref` on the CLI)
-2. `--age-key-op-ref` / `SEAL_AGE_KEY_OP_REF` (cached `op read` → `SOPS_AGE_KEY`)
-3. First matching `.seal.toml` `[[keys]]` rule for the bundle's repo-relative path (cached `op read` → `SOPS_AGE_KEY`)
-4. Ambient `sops` environment (`SOPS_AGE_KEY_CMD`, `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, or default key path)
+1. Explicit CLI/env flags: `--age-key-file` / `SEAL_AGE_KEY_FILE` or `--age-key-op-ref` / `SEAL_AGE_KEY_OP_REF`
+2. First matching repository `.seal.toml` `[[keys]]` rule for the bundle's repo-relative path (cached `op read` → `SOPS_AGE_KEY`)
+3. User config `~/.config/seal/config.toml` (override via `--user-config` / `SEAL_CONFIG`): `op` (optional default `op_ref`), `file` (`age_key_file`), or `ambient`
+4. Ambient `sops` environment (`SOPS_AGE_KEY_CMD`, `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, or existing default SOPS `keys.txt`)
+5. Unconfigured: prompts interactively on a TTY to run `seal init`, or fails fast with `NotInitialized` in non-interactive / `--json` mode before prompting for any secret value.
+
+Zero-decryption commands (`list`, `keys`, `diff`, `verify`, `check`, `keygen`, `completions`, `set` for a brand-new bundle) and broker `seal run <profile>` never prompt or require initialization.
 
 ## Installation
 
@@ -101,19 +109,19 @@ curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | 
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.3.0 SEAL_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.4.0 SEAL_INSTALL_DIR=/usr/local/bin sh
 ```
 
 ### 2. Via `mise` (recommended for pinned team & CI setups)
 
 ```sh
-mise use -g github:badmachines/seal@0.3.0
+mise use -g github:badmachines/seal@0.4.0
 ```
 
 ### 3. Via `cargo`
 
 ```sh
-cargo install --git https://github.com/badmachines/seal.git --tag v0.3.0 --locked
+cargo install --git https://github.com/badmachines/seal.git --tag v0.4.0 --locked
 ```
 
 ## Development

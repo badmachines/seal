@@ -5,11 +5,12 @@ Standalone Rust (Edition 2024) CLI and library for SOPS + `age` secrets, 1Passwo
 ## Architecture
 
 - `src/age_keys.rs` — Pure-Rust X25519 key generation (`x25519-dalek` + `getrandom` + `bech32`), Bech32 recipient validation (classic X25519, PQ, tagged, and hardware `age` plugins), and zero-allocation secret-marker redaction.
+- `src/atomic_fs.rs` — Shared atomic temp-file-and-rename writer (`write_file_atomic`) supporting both default umask (SOPS bundles) and private (`0700` newly created dirs, `0600` file, symlinked-parent refusal) permissions.
 - `src/process.rs` — Shared subprocess execution (`run_secret_command`), version parsing, and secret-scrubbing stderr sanitization (`sanitize_stderr`) with zeroized buffers.
 - `src/model.rs` — Guarded domain types (`SecretName`, `ProfileName`, `OpReference`, `OpItemSegment`, redacted `ZeroizeOnDrop` `SecretValue`, `UnsetMode`, `RekeyStatus`, structured output types).
 - `src/error.rs` — Structured opaque `SealError` enum; error messages never embed secret values or raw file snippets.
 - `src/policy.rs` — Canonical `RepoRoot` / `RepoBundlePath` symlink-safe containment, `.sops.yaml` creation rule parser (`age` CSV, `key_groups`, YAML anchors) with cryptographic `age` recipient validation, host broker `policy.json` loader, and bundle discovery.
-- `src/config.rs` — Optional `.seal.toml` parser (`[[keys]]` per-path 1Password key rules and `parity` bundle groups) and `AgeKeyResolver` returning `ResolvedAgeKey` with per-invocation zeroized in-memory caching.
+- `src/config.rs` — Optional `.seal.toml` parser (`[[keys]]` per-path 1Password key rules and `parity` bundle groups), user-level `~/.config/seal/config.toml` (`UserConfig` non-secret mode preferences written atomically with `0700`/`0600` perms), and 5-tier `AgeKeyResolver` returning `ResolvedAgeKey` (or `SealError::NotInitialized`) with per-invocation zeroized in-memory caching.
 - `src/sops.rs` — `SopsRunner` trait + `ProcessSops` implementation (`--disable-version-check`, `--config`, stdin-only secret transfer, deterministic `ResolvedAgeKey` env isolation stripping conflicting `SOPS_AGE_*` / SSH / `OP_*` vars, `updatekeys`) and zero-decryption metadata inspector.
 - `src/onepassword.rs` — `OpRunner` trait + `ProcessOp` wrapper around `op read --no-newline` and stdin-only `op item create --format json -` (returning canonical ID-based `op://` refs and scrubbing raw response bytes).
 - `src/ops.rs` — Core sans-IO / mockable operations (`list`, `keys`, `diff`, `set`, `unset`, `import-op`, `deliver`, `rekey`, `verify`, `keygen`, `doctor`, `merge_local_bundles`, `filter_secrets`) with atomic bundle creation.

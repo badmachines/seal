@@ -2,23 +2,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeroize::Zeroizing;
 
 use crate::age_keys::generate_x25519_keypair;
-use crate::config::{AgeKeyResolver, SealConfig};
+use crate::atomic_fs::{AtomicWritePermissions, write_file_atomic};
+use crate::config::{
+    AgeKeyResolver, ResolvedAgeKey, SealConfig, UserConfig, default_sops_age_key_file,
+    resolve_user_config_path,
+};
 use crate::error::SealError;
 use crate::model::{
     BrokerPolicyStatus, BundleCheck, BundleDiff, BundleFormat, BundleKeys, BundleSummary,
-    DeserializedSecret, DoctorReport, KeygenOutcome, OpItemSegment, OpReference, ParityCheck,
-    ProfileEntry, ProfileName, RekeyOutcome, RekeyStatus, SealConfigStatus, SecretName,
-    SecretValue, SopsConfigStatus, ToolStatus, UnsetMode, UnsetOutcome, VerifyReport, WriteOutcome,
-    WriteStatus,
+    DeserializedSecret, DoctorReport, InitOutcome, KeygenOutcome, OpItemSegment, OpReference,
+    ParityCheck, ProfileEntry, ProfileName, RekeyOutcome, RekeyStatus, SealConfigStatus,
+    SecretName, SecretValue, SopsConfigStatus, ToolStatus, UnsetMode, UnsetOutcome,
+    UserConfigStatus, VerifyReport, WriteOutcome, WriteStatus,
 };
 use crate::onepassword::OpRunner;
 use crate::policy::{
@@ -26,8 +30,6 @@ use crate::policy::{
     resolve_bundle_input,
 };
 use crate::sops::{SopsRunner, inspect_bundle_metadata};
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct BundleDelivery {
     abs: PathBuf,
@@ -39,6 +41,7 @@ struct PlannedRekey {
     rel: String,
     recipient_count: usize,
     needs_update: bool,
+    age_key: Option<ResolvedAgeKey>,
 }
 
 /// Lists host broker profiles from `policy_path`.
@@ -215,15 +218,23 @@ pub enum SetTargetState {
     New,
 }
 
+enum PreparedSetKind {
+    Existing {
+        age_key: ResolvedAgeKey,
+        current: BTreeMap<String, SecretValue>,
+    },
+    New,
+}
+
 /// Validated target metadata produced by [`prepare_set_target`] and consumed
-/// by [`set_secret_prepared`] to avoid repeating filesystem and `.sops.yaml`
-/// validation after prompting or fetching from 1Password.
-#[derive(Debug, Clone)]
+/// by [`set_secret_prepared`] to fail fast on path, `.sops.yaml`, key-resolution,
+/// or decryption errors before prompting or fetching from 1Password, without
+/// decrypting existing bundles more than once.
 pub struct PreparedSetTarget {
     repo: RepoRoot,
     bundle: RepoBundlePath,
     format: BundleFormat,
-    state: SetTargetState,
+    kind: PreparedSetKind,
 }
 
 impl PreparedSetTarget {
@@ -236,24 +247,52 @@ impl PreparedSetTarget {
     /// Returns whether the target bundle already exists or will be newly created.
     #[must_use]
     pub const fn state(&self) -> SetTargetState {
-        self.state
+        match self.kind {
+            PreparedSetKind::Existing { .. } => SetTargetState::Existing,
+            PreparedSetKind::New => SetTargetState::New,
+        }
     }
 }
 
-/// Pre-validates the target bundle path, extension, and (for new bundles)
-/// `.sops.yaml` creation rule before reading or prompting for a secret value.
+impl fmt::Debug for PreparedSetTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("PreparedSetTarget");
+        s.field("bundle", &self.bundle.rel)
+            .field("format", &self.format)
+            .field("state", &self.state());
+        if let PreparedSetKind::Existing { current, .. } = &self.kind {
+            s.field("preloaded_keys", &current.len());
+        }
+        s.finish_non_exhaustive()
+    }
+}
+
+/// Pre-validates the target bundle path, extension, and either decrypts an
+/// existing bundle once upfront or validates the `.sops.yaml` creation rule for
+/// a new bundle before reading or prompting for a secret value.
+///
+/// New bundles require no `age` private key and never invoke `keys` or `sops`
+/// during preparation. Existing bundles resolve the `age` key and decrypt once
+/// here so missing or invalid keys fail immediately before prompting or calling
+/// 1Password.
 ///
 /// # Errors
 ///
 /// Returns [`SealError`] if the path escapes `repo_root`, is a symlink or
-/// directory, has an unsupported extension, or lacks a matching non-empty
-/// `age` creation rule in `.sops.yaml`.
-pub fn prepare_set_target(repo_root: &Path, bundle: &Path) -> Result<PreparedSetTarget, SealError> {
+/// directory, has an unsupported extension, lacks a matching non-empty `age`
+/// creation rule in `.sops.yaml` (for new bundles), or fails key resolution or
+/// SOPS decryption (for existing bundles).
+pub fn prepare_set_target(
+    sops: &dyn SopsRunner,
+    keys: &AgeKeyResolver<'_>,
+    repo_root: &Path,
+    bundle: &Path,
+) -> Result<PreparedSetTarget, SealError> {
     let repo = RepoRoot::open(repo_root)?;
     let resolved = repo.resolve_bundle_path(bundle)?;
     let format = BundleFormat::from_path(&resolved.abs)?;
 
-    let state = match fs::symlink_metadata(&resolved.abs) {
+    let kind = match fs::symlink_metadata(&resolved.abs) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(SealError::SymlinkDisallowed { path: resolved.abs });
@@ -261,7 +300,9 @@ pub fn prepare_set_target(repo_root: &Path, bundle: &Path) -> Result<PreparedSet
             if !meta.file_type().is_file() {
                 return Err(SealError::NotARegularFile { path: resolved.abs });
             }
-            SetTargetState::Existing
+            let age_key = keys.resolve(Some(&resolved.rel))?;
+            let current = sops.decrypt_map(&resolved.abs, format, &age_key)?;
+            PreparedSetKind::Existing { age_key, current }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let config = SopsConfig::load(repo.as_path())?;
@@ -275,7 +316,7 @@ pub fn prepare_set_target(repo_root: &Path, bundle: &Path) -> Result<PreparedSet
                     path: PathBuf::from(&resolved.rel),
                 });
             }
-            SetTargetState::New
+            PreparedSetKind::New
         }
         Err(source) => {
             return Err(SealError::Io {
@@ -289,7 +330,7 @@ pub fn prepare_set_target(repo_root: &Path, bundle: &Path) -> Result<PreparedSet
         repo,
         bundle: resolved,
         format,
-        state,
+        kind,
     })
 }
 
@@ -310,65 +351,68 @@ pub fn set_secret(
     key: &SecretName,
     value: &SecretValue,
 ) -> Result<WriteOutcome, SealError> {
-    let target = prepare_set_target(repo_root, bundle)?;
-    set_secret_prepared(sops, keys, &target, key, value)
+    let target = prepare_set_target(sops, keys, repo_root, bundle)?;
+    set_secret_prepared(sops, target, key, value)
 }
 
 /// Writes or updates a single key using an already-validated [`PreparedSetTarget`].
 ///
+/// Consumes `target` so preloaded secret values and inline `age` keys are
+/// scrubbed on return and stale snapshots cannot be reused.
+///
 /// # Errors
 ///
-/// Returns [`SealError`] on filesystem, `op`, or `sops` failure.
+/// Returns [`SealError`] on filesystem or `sops` failure.
 pub fn set_secret_prepared(
     sops: &dyn SopsRunner,
-    keys: &AgeKeyResolver<'_>,
-    target: &PreparedSetTarget,
+    target: PreparedSetTarget,
     key: &SecretName,
     value: &SecretValue,
 ) -> Result<WriteOutcome, SealError> {
-    if target.state == SetTargetState::New {
-        let mut entries = BTreeMap::new();
-        entries.insert(key.clone(), value.clone());
-        let encrypted = sops.encrypt_new(
-            target.repo.as_path(),
-            &target.bundle.rel,
-            target.format,
-            &entries,
-        )?;
-        write_file_atomic(&target.bundle.abs, encrypted.as_bytes())?;
-        return Ok(WriteOutcome {
-            bundle: target.bundle.rel.clone(),
-            key: key.to_string(),
-            status: WriteStatus::Created,
-        });
-    }
+    let PreparedSetTarget {
+        repo,
+        bundle,
+        format,
+        kind,
+    } = target;
 
-    let age_key = keys.resolve(Some(&target.bundle.rel))?;
-    let current = sops.decrypt_map(&target.bundle.abs, target.format, &age_key)?;
-    if current
-        .get(key.as_str())
-        .is_some_and(|existing| existing == value)
-    {
-        return Ok(WriteOutcome {
-            bundle: target.bundle.rel.clone(),
-            key: key.to_string(),
-            status: WriteStatus::Unchanged,
-        });
-    }
+    match kind {
+        PreparedSetKind::New => {
+            let mut entries = BTreeMap::new();
+            entries.insert(key.clone(), value.clone());
+            let encrypted = sops.encrypt_new(repo.as_path(), &bundle.rel, format, &entries)?;
+            write_file_atomic(
+                &bundle.abs,
+                encrypted.as_bytes(),
+                AtomicWritePermissions::Default,
+            )?;
+            Ok(WriteOutcome {
+                bundle: bundle.rel,
+                key: key.to_string(),
+                status: WriteStatus::Created,
+            })
+        }
+        PreparedSetKind::Existing { age_key, current } => {
+            let unchanged = current
+                .get(key.as_str())
+                .is_some_and(|existing| existing == value);
+            drop(current);
+            if unchanged {
+                return Ok(WriteOutcome {
+                    bundle: bundle.rel,
+                    key: key.to_string(),
+                    status: WriteStatus::Unchanged,
+                });
+            }
 
-    sops.set_key(
-        target.repo.as_path(),
-        &target.bundle.rel,
-        target.format,
-        key,
-        value,
-        &age_key,
-    )?;
-    Ok(WriteOutcome {
-        bundle: target.bundle.rel.clone(),
-        key: key.to_string(),
-        status: WriteStatus::Written,
-    })
+            sops.set_key(repo.as_path(), &bundle.rel, format, key, value, &age_key)?;
+            Ok(WriteOutcome {
+                bundle: bundle.rel,
+                key: key.to_string(),
+                status: WriteStatus::Written,
+            })
+        }
+    }
 }
 
 /// Removes a key from an existing SOPS bundle.
@@ -430,9 +474,9 @@ pub fn import_from_op(
     key: &SecretName,
     reference: &OpReference,
 ) -> Result<WriteOutcome, SealError> {
-    let target = prepare_set_target(repo_root, bundle)?;
+    let target = prepare_set_target(sops, keys, repo_root, bundle)?;
     let secret = op.read_secret(reference)?;
-    set_secret_prepared(sops, keys, &target, key, &secret)
+    set_secret_prepared(sops, target, key, &secret)
 }
 
 /// Reads a JSON deliveries document `{ "bundle": { "KEY": "value" } }` from
@@ -511,9 +555,18 @@ pub fn deliver_from_reader<R: Read>(
         );
     }
 
-    let mut outcomes = Vec::new();
+    // Pre-resolve every bundle's age key before decrypting or mutating any bundle
+    // so a NotInitialized or key-fetch error on a later bundle never leaves
+    // earlier bundles partially mutated.
+    let mut resolved_keys: Vec<(String, BundleDelivery, ResolvedAgeKey)> =
+        Vec::with_capacity(plan.len());
     for (rel_path, delivery) in plan {
         let age_key = keys.resolve(Some(&rel_path))?;
+        resolved_keys.push((rel_path, delivery, age_key));
+    }
+
+    let mut outcomes = Vec::new();
+    for (rel_path, delivery, age_key) in resolved_keys {
         let existing = sops.decrypt_map(&delivery.abs, delivery.format, &age_key)?;
         for (key, value) in delivery.entries {
             if existing
@@ -590,21 +643,29 @@ pub fn rekey_bundles(
             rel: target.rel,
             recipient_count: expected.len(),
             needs_update: meta.age_recipients != expected,
+            age_key: None,
         });
+    }
+
+    // Key-resolution pass: resolve every needed age key before mutating any bundle
+    // so a missing key or NotInitialized error leaves all bundles untouched.
+    for item in &mut plan {
+        if item.needs_update {
+            item.age_key = Some(keys.resolve(Some(&item.rel))?);
+        }
     }
 
     let mut outcomes = Vec::with_capacity(plan.len());
     for item in plan {
-        if !item.needs_update {
+        let Some(age_key) = item.age_key else {
             outcomes.push(RekeyOutcome {
                 bundle: item.rel,
                 status: RekeyStatus::Unchanged,
                 recipient_count: item.recipient_count,
             });
             continue;
-        }
+        };
 
-        let age_key = keys.resolve(Some(&item.rel))?;
         sops.update_keys(repo.as_path(), &item.rel, &age_key)?;
         outcomes.push(RekeyOutcome {
             bundle: item.rel,
@@ -852,15 +913,22 @@ pub struct DoctorEnv {
     pub explicit_flag: ExplicitAgeKeyFlag,
     /// Highest-precedence ambient `SOPS_AGE_KEY*` environment variable set.
     pub ambient_sops_key: AmbientSopsKeyEnv,
+    /// Whether SOPS's default `keys.txt` file exists on disk.
+    pub default_sops_key_file_exists: bool,
+    /// Resolved user-level `~/.config/seal/config.toml` path to inspect.
+    pub user_config_path: Option<PathBuf>,
     /// `OP_SERVICE_ACCOUNT_TOKEN` is set and non-empty.
     pub op_service_account_token_set: bool,
 }
 
 impl DoctorEnv {
     /// Inspects presence (never values) of relevant environment variables in
-    /// the current process alongside explicit CLI key flags.
+    /// the current process alongside explicit CLI key flags and user config path.
     #[must_use]
-    pub fn from_process(explicit_flag: ExplicitAgeKeyFlag) -> Self {
+    pub fn from_process(
+        explicit_flag: ExplicitAgeKeyFlag,
+        user_config_override: Option<&Path>,
+    ) -> Self {
         let ambient_sops_key = if is_non_empty_env("SOPS_AGE_KEY_CMD") {
             AmbientSopsKeyEnv::Cmd
         } else if is_non_empty_env("SOPS_AGE_KEY") {
@@ -874,9 +942,81 @@ impl DoctorEnv {
         Self {
             explicit_flag,
             ambient_sops_key,
+            default_sops_key_file_exists: default_sops_age_key_file()
+                .is_some_and(|path| path.is_file()),
+            user_config_path: resolve_user_config_path(user_config_override),
             op_service_account_token_set: is_non_empty_env("OP_SERVICE_ACCOUNT_TOKEN"),
         }
     }
+}
+
+/// Options controlling [`init_user_config`] overwrite behavior and next-step hints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InitOptions {
+    /// Overwrite an existing user config file when `true`.
+    pub force: bool,
+    /// Whether the 1Password CLI (`op`) is available on this host.
+    pub op_available: bool,
+    /// Whether `OP_SERVICE_ACCOUNT_TOKEN` is set in the environment.
+    pub op_service_account_token_set: bool,
+}
+
+/// Writes non-secret user preferences (`~/.config/seal/config.toml`) atomically
+/// and computes actionable next steps for the selected mode.
+///
+/// # Errors
+///
+/// Returns [`SealError`] if writing the user config fails or an existing config
+/// would be overwritten without `options.force`.
+pub fn init_user_config(
+    config_path: &Path,
+    config: &UserConfig,
+    options: InitOptions,
+) -> Result<InitOutcome, SealError> {
+    config.write_atomic(config_path, options.force)?;
+
+    let mut next_steps = Vec::new();
+    match config {
+        UserConfig::Op { op_ref } => {
+            if !options.op_available {
+                next_steps.push(
+                    "Install the 1Password CLI (`op`) and authenticate (`eval $(op signin)` or set `OP_SERVICE_ACCOUNT_TOKEN`).".to_owned(),
+                );
+            } else if !options.op_service_account_token_set {
+                next_steps.push(
+                    "Authenticate 1Password CLI with `eval $(op signin)` or set `OP_SERVICE_ACCOUNT_TOKEN`.".to_owned(),
+                );
+            }
+            if op_ref.is_none() {
+                next_steps.push(
+                    "Configure `[[keys]]` rules in repository `.seal.toml`, or pass `--age-key-op-ref`."
+                        .to_owned(),
+                );
+            }
+        }
+        UserConfig::File { age_key_file } => {
+            if !age_key_file.is_file() {
+                next_steps.push(format!(
+                    "Key file {} does not exist yet; create or place your age key there (e.g. `age-keygen -o {}`).",
+                    age_key_file.display(),
+                    age_key_file.display()
+                ));
+            }
+        }
+        UserConfig::Ambient => {
+            next_steps.push(
+                "Ensure `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, `SOPS_AGE_KEY_CMD`, or your default SOPS `keys.txt` is available when decrypting.".to_owned(),
+            );
+        }
+    }
+
+    Ok(InitOutcome {
+        path: config_path.to_path_buf(),
+        mode: config.mode(),
+        op_ref: config.op_ref().cloned(),
+        age_key_file: config.age_key_file().map(Path::to_path_buf),
+        next_steps,
+    })
 }
 
 fn is_non_empty_env(name: &str) -> bool {
@@ -972,7 +1112,8 @@ where
         },
     };
 
-    let age_key_source = resolve_age_key_source_label(doctor_env, &seal_config);
+    let user_config = inspect_user_config_status(doctor_env.user_config_path.as_deref());
+    let age_key_source = resolve_age_key_source_label(doctor_env, &seal_config, &user_config);
 
     let broker_policy = match BrokerPolicy::load(policy_path) {
         Ok(policy) => BrokerPolicyStatus {
@@ -992,13 +1133,54 @@ where
         tools,
         age_key_source,
         op_service_account_token_set: doctor_env.op_service_account_token_set,
+        user_config,
         sops_config,
         seal_config,
         broker_policy,
     }
 }
 
-fn resolve_age_key_source_label(doctor_env: &DoctorEnv, seal_config: &SealConfigStatus) -> String {
+fn inspect_user_config_status(path: Option<&Path>) -> UserConfigStatus {
+    let Some(path) = path else {
+        return UserConfigStatus {
+            present: false,
+            ok: true,
+            path: None,
+            mode: None,
+            error: None,
+        };
+    };
+
+    match UserConfig::load_optional(path) {
+        Ok(Some(cfg)) => UserConfigStatus {
+            present: true,
+            ok: true,
+            path: Some(path.to_path_buf()),
+            mode: Some(cfg.mode()),
+            error: None,
+        },
+        Ok(None) => UserConfigStatus {
+            present: false,
+            ok: true,
+            path: Some(path.to_path_buf()),
+            mode: None,
+            error: None,
+        },
+        Err(err) => UserConfigStatus {
+            present: true,
+            ok: false,
+            path: Some(path.to_path_buf()),
+            mode: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+fn resolve_age_key_source_label(
+    doctor_env: &DoctorEnv,
+    seal_config: &SealConfigStatus,
+    user_config: &UserConfigStatus,
+) -> String {
     match doctor_env.explicit_flag {
         ExplicitAgeKeyFlag::File => return "--age-key-file".to_owned(),
         ExplicitAgeKeyFlag::OpRef => return "--age-key-op-ref".to_owned(),
@@ -1007,11 +1189,23 @@ fn resolve_age_key_source_label(doctor_env: &DoctorEnv, seal_config: &SealConfig
     if seal_config.present && seal_config.ok && seal_config.key_rules > 0 {
         return ".seal.toml".to_owned();
     }
+    if user_config.present
+        && user_config.ok
+        && let Some(mode) = user_config.mode
+    {
+        return format!("user-config:{mode}");
+    }
     match doctor_env.ambient_sops_key {
         AmbientSopsKeyEnv::Cmd => "env:SOPS_AGE_KEY_CMD".to_owned(),
         AmbientSopsKeyEnv::Key => "env:SOPS_AGE_KEY".to_owned(),
         AmbientSopsKeyEnv::File => "env:SOPS_AGE_KEY_FILE".to_owned(),
-        AmbientSopsKeyEnv::None => "default".to_owned(),
+        AmbientSopsKeyEnv::None => {
+            if doctor_env.default_sops_key_file_exists {
+                "default-key-file".to_owned()
+            } else {
+                "unconfigured".to_owned()
+            }
+        }
     }
 }
 
@@ -1103,67 +1297,6 @@ pub fn filter_secrets(
     }
     drop(secrets);
     Ok(filtered)
-}
-
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn persist(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(ref path) = self.path {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), SealError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|source| SealError::Io {
-        context: format!("creating parent directory {}", parent.display()),
-        source,
-    })?;
-
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".seal-tmp-{}-{seq}", std::process::id());
-    let tmp_path = parent.join(tmp_name);
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|source| SealError::Io {
-            context: format!("creating temporary bundle {}", tmp_path.display()),
-            source,
-        })?;
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-
-    file.write_all(bytes).map_err(|source| SealError::Io {
-        context: format!("writing temporary bundle {}", tmp_path.display()),
-        source,
-    })?;
-    file.sync_all().map_err(|source| SealError::Io {
-        context: format!("syncing temporary bundle {}", tmp_path.display()),
-        source,
-    })?;
-    drop(file);
-
-    fs::rename(&tmp_path, target).map_err(|source| SealError::Io {
-        context: format!("renaming {} to {}", tmp_path.display(), target.display()),
-        source,
-    })?;
-    guard.persist();
-    Ok(())
 }
 
 fn probe_binary_version(program: &str) -> Option<String> {

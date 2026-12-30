@@ -282,4 +282,17 @@ pub enum SealError {
         /// Validation failure description.
         reason: String,
     },
+
+    /// No `age` key source is configured (CLI flag, `.seal.toml`, user config, or ambient SOPS key).
+    #[error(
+        "seal is not initialized: run `seal init`, pass --age-key-file/--age-key-op-ref, configure .seal.toml, or set SOPS_AGE_KEY*"
+    )]
+    NotInitialized,
+
+    /// User configuration file already exists and `--force` was not supplied.
+    #[error("user config already exists at {path}; pass --force to overwrite")]
+    ConfigAlreadyExists {
+        /// Existing user configuration file path.
+        path: PathBuf,
+    },
 }

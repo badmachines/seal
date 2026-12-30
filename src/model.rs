@@ -643,6 +643,89 @@ pub struct SealConfigStatus {
     pub error: Option<String>,
 }
 
+/// Key-resolution mode persisted in `~/.config/seal/config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserConfigMode {
+    /// Resolve keys via 1Password (`op`) using repo `.seal.toml` rules and/or
+    /// an optional user-level default `op_ref`.
+    Op,
+    /// Use an explicit local `age` private key file.
+    File,
+    /// Delegate to ambient `SOPS_AGE_KEY*` environment variables or default SOPS key file.
+    Ambient,
+}
+
+impl UserConfigMode {
+    /// Returns the canonical lowercase string name of the mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Op => "op",
+            Self::File => "file",
+            Self::Ambient => "ambient",
+        }
+    }
+}
+
+impl fmt::Display for UserConfigMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UserConfigMode {
+    type Err = SealError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "op" => Ok(Self::Op),
+            "file" => Ok(Self::File),
+            "ambient" => Ok(Self::Ambient),
+            _ => Err(SealError::Config {
+                context: "parsing user config mode".to_owned(),
+                reason: "expected one of: op, file, ambient".to_owned(),
+            }),
+        }
+    }
+}
+
+/// Status of the user-level `~/.config/seal/config.toml` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserConfigStatus {
+    /// Whether the user config file exists on disk.
+    pub present: bool,
+    /// Whether the user config loaded and validated cleanly (`true` when absent).
+    pub ok: bool,
+    /// Resolved user config path, when determinable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// Configured key mode (`op`, `file`, or `ambient`) when present and valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<UserConfigMode>,
+    /// Error summary when the user config exists but failed to load or validate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of `seal init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InitOutcome {
+    /// Path where the user config was written.
+    pub path: PathBuf,
+    /// Selected key resolution mode (`op`, `file`, or `ambient`).
+    pub mode: UserConfigMode,
+    /// Optional default 1Password `op://` reference (for `op` mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_ref: Option<OpReference>,
+    /// Configured `age` private key file path (for `file` mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_key_file: Option<PathBuf>,
+    /// Actionable next steps for the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub next_steps: Vec<String>,
+}
+
 /// Status of the host broker `policy.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrokerPolicyStatus {
@@ -666,6 +749,8 @@ pub struct DoctorReport {
     pub age_key_source: String,
     /// Whether `OP_SERVICE_ACCOUNT_TOKEN` is set in the environment.
     pub op_service_account_token_set: bool,
+    /// Status of the user-level `~/.config/seal/config.toml` configuration.
+    pub user_config: UserConfigStatus,
     /// Status of `.sops.yaml` in the repository root.
     pub sops_config: SopsConfigStatus,
     /// Status of the optional `.seal.toml` repository configuration.
