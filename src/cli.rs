@@ -1,0 +1,152 @@
+//! Command-line interface definitions (`clap` v4).
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use clap_complete::Shell;
+
+use crate::model::{OpReference, SecretName};
+use crate::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH};
+
+/// Agent-safe CLI for SOPS + age secrets, 1Password sealing, and scoped runtime injection.
+#[derive(Debug, Parser)]
+#[command(name = "seal", version, about, long_about = None, propagate_version = true)]
+pub struct Cli {
+    /// Emit machine-readable JSON output on stdout.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Path to the SOPS repository root containing `.sops.yaml`.
+    #[arg(long, global = true, env = "SEAL_REPO", default_value = ".")]
+    pub repo: PathBuf,
+
+    /// Path to the host `sops-access` broker policy file.
+    #[arg(
+        long,
+        global = true,
+        env = "SEAL_POLICY",
+        default_value = DEFAULT_POLICY_PATH
+    )]
+    pub policy: PathBuf,
+
+    /// Path to the root-owned broker executable invoked by `seal run`.
+    #[arg(
+        long,
+        global = true,
+        env = "SEAL_BROKER",
+        default_value = DEFAULT_BROKER_PATH
+    )]
+    pub broker: PathBuf,
+
+    /// Path to the `sops` executable.
+    #[arg(long, global = true, env = "SEAL_SOPS_BIN", default_value = "sops")]
+    pub sops_bin: PathBuf,
+
+    /// Path to the 1Password CLI (`op`) executable.
+    #[arg(long, global = true, env = "SEAL_OP_BIN", default_value = "op")]
+    pub op_bin: PathBuf,
+
+    /// Optional explicit `age` private key file (overrides `SOPS_AGE_KEY_FILE`).
+    #[arg(long, global = true, env = "SEAL_AGE_KEY_FILE")]
+    pub age_key_file: Option<PathBuf>,
+
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+/// Supported `seal` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// List broker profiles (from host policy) or SOPS bundles (in a repository).
+    List {
+        /// List SOPS bundles under `--repo` instead of host broker profiles.
+        #[arg(long)]
+        bundles: bool,
+    },
+
+    /// Print secret key names only (never values, zero decryption) for a bundle or profile.
+    Keys {
+        /// Bundle file path or host broker profile name.
+        target: String,
+    },
+
+    /// Encrypt and write a secret key from stdin, a file, or an interactive hidden prompt.
+    Set {
+        /// Bundle path (relative to `--repo` or absolute inside `--repo`).
+        bundle: PathBuf,
+
+        /// Secret variable name (`[A-Za-z_][A-Za-z0-9_]*`).
+        key: SecretName,
+
+        /// Read secret value from a file instead of stdin/TTY prompt.
+        #[arg(long, conflicts_with = "stdin")]
+        value_file: Option<PathBuf>,
+
+        /// Read secret value from stdin (default when stdin is not a TTY).
+        #[arg(long)]
+        stdin: bool,
+
+        /// Preserve trailing newline(s) from stdin or `--value-file`.
+        #[arg(long)]
+        raw: bool,
+    },
+
+    /// Remove a secret key from an existing SOPS bundle.
+    Unset {
+        /// Bundle path (relative to `--repo` or absolute inside `--repo`).
+        bundle: PathBuf,
+
+        /// Secret variable name to remove.
+        key: SecretName,
+
+        /// Succeed without error when the key is already absent.
+        #[arg(long)]
+        if_exists: bool,
+    },
+
+    /// Pipe a secret directly from 1Password (`op read`) into a SOPS bundle.
+    ImportOp {
+        /// Bundle path (relative to `--repo` or absolute inside `--repo`).
+        bundle: PathBuf,
+
+        /// Secret variable name to write.
+        key: SecretName,
+
+        /// 1Password secret reference (`op://<vault>/<item>/<field>`).
+        reference: OpReference,
+    },
+
+    /// Deliver `{ "bundle": { "KEY": "value" } }` JSON from stdin into SOPS bundles.
+    Deliver,
+
+    /// Verify SOPS bundle structure, encryption, MAC, and `.sops.yaml` recipients without decrypting.
+    Verify {
+        /// Optional explicit bundle paths (verifies all bundles under `--repo` when omitted).
+        paths: Vec<PathBuf>,
+    },
+
+    /// Check local tooling (`sops`, `age`, `op`), `.sops.yaml`, and host broker policy.
+    Check,
+
+    /// Execute a command with scoped secrets injected into its environment.
+    Run {
+        /// Comma-separated host broker profile names (ignored when `--bundle` is set).
+        #[arg(value_name = "PROFILES", required_unless_present = "bundles")]
+        profiles: Option<String>,
+
+        /// Decrypt local SOPS bundle(s) directly instead of using the host root broker.
+        #[arg(long = "bundle", value_name = "PATH")]
+        bundles: Vec<PathBuf>,
+
+        /// Command and arguments to execute after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+
+    /// Generate shell completion script for bash, zsh, fish, or powershell.
+    Completions {
+        /// Target shell.
+        shell: Shell,
+    },
+}
