@@ -52,14 +52,30 @@ All commands accept `--json` for machine-readable output.
 
 ## Installation
 
-### From GitHub Releases (shell / `mise`)
+`seal` is a public, standalone single binary with zero runtime dependencies (just `sops` and optionally `op`).
+
+### 1. One-line checksum-verified installer (Linux & macOS, `x86_64` / `arm64`)
 
 ```sh
-# Via mise (pinned release binary)
-mise use -g github:badmachines/seal@0.1.0
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | sh
+```
 
-# Or install from source
-cargo install --git https://github.com/badmachines/seal.git --locked
+Pin a version or custom directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.1.0 SEAL_INSTALL_DIR=/usr/local/bin sh
+```
+
+### 2. Via `mise` (recommended for pinned team & CI setups)
+
+```sh
+mise use -g github:badmachines/seal@0.1.0
+```
+
+### 3. Via `cargo`
+
+```sh
+cargo install --git https://github.com/badmachines/seal.git --tag v0.1.0 --locked
 ```
 
 ## Development
