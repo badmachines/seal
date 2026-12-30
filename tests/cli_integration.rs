@@ -1035,7 +1035,7 @@ fn opaque_yaml_json_and_regex_errors_never_leak_snippets() {
     match &regex_err {
         SealError::Regex { pattern, reason } => {
             assert_eq!(pattern, bad_pattern);
-            assert!(!reason.is_empty());
+            assert_ne!(reason, "");
         }
         other => panic!("expected SealError::Regex, got {other:?}"),
     }
@@ -1190,7 +1190,7 @@ fn verify_enforces_seal_toml_parity_groups_on_repo_wide_runs() {
     // Explicit path verification skips repo-wide parity groups.
     let single = verify_bundles(repo, &[PathBuf::from("secrets/prod.sops.json")]).unwrap();
     assert!(single.ok);
-    assert!(single.parity.is_empty());
+    assert_eq!(single.parity, Vec::new());
 }
 
 #[test]
