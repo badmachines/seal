@@ -1,0 +1,220 @@
+# Drop-in GitHub Actions Infrastructure Apply workflow (`seal` blueprint — Track B).
+#
+# Security design:
+#   - Zero static `AGE-SECRET-KEY-1...` in GitHub secrets.
+#   - `OP_SERVICE_ACCOUNT_TOKEN` lives ONLY in protected GitHub Environments
+#     (`<PROJECT>-staging`, `<PROJECT>-prod`) locked to `main` with Required
+#     Reviewers on production. Never store it as a repository-wide secret.
+#   - `seal run <bundle> -- <cmd>` fetches the scoped `<VAULT_OPS>` age key in
+#     zeroized RAM, decrypts the bundle in memory, and strips `OP_*`, `SOPS_*`,
+#     `AGE_*`, `SEAL_*`, and `INFISICAL_*` before exec'ing `tofu` or `ansible`.
+#   - Immutable plan SHA-256 verification guarantees `apply` executes the exact
+#     plan reviewed in `plan`.
+#
+# Replace `<PROJECT>` with your repository/project slug and adapt the OpenTofu
+# working directory (`tofu/<env>`) or switch to the commented Ansible step.
+
+name: Infra Apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        required: true
+        type: choice
+        options:
+          - staging
+          - prod
+
+permissions:
+  contents: read
+  # Ready for OIDC Workload Identity Federation (AWS/GCP/Tailscale/etc.)
+  id-token: write
+
+concurrency:
+  group: infra-apply-${{ inputs.environment }}
+  # Never cancel an in-flight infrastructure apply.
+  cancel-in-progress: false
+
+env:
+  SEAL_VERSION: v0.6.0
+  SOPS_VERSION: "3.13.3"
+  OP_VERSION: "2.44.0"
+  TOFU_VERSION: "1.9.0"
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  plan:
+    name: Plan (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    # Optional: use a dedicated read-only plan environment (`<PROJECT>-<env>-plan`)
+    # if you separate plan credentials from apply credentials.
+    environment: <PROJECT>-${{ inputs.environment }}
+    outputs:
+      env_name: ${{ inputs.environment }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install checksum-verified seal, sops, op, and tofu
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.local/bin"
+
+          # seal (installer verifies SHA-256 against release SHA256SUMS.txt)
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://raw.githubusercontent.com/badmachines/seal/${SEAL_VERSION}/install.sh" \
+            | SEAL_VERSION="${SEAL_VERSION}" SEAL_INSTALL_DIR="${HOME}/.local/bin" sh
+
+          # sops (pin checksum from https://github.com/getsops/sops/releases)
+          SOPS_BIN="/tmp/sops"
+          SOPS_SHA256="e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64" \
+            -o "${SOPS_BIN}"
+          printf '%s  %s\n' "${SOPS_SHA256}" "${SOPS_BIN}" | sha256sum -c -
+          install -m 0755 "${SOPS_BIN}" "${HOME}/.local/bin/sops"
+
+          # 1Password CLI (`op`)
+          OP_ZIP="/tmp/op_linux_amd64_v${OP_VERSION}.zip"
+          OP_SHA256="1a4ee124f17d306bb280916be7cb51b0ff897944f776f2110d2d19b05b54824c"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_amd64_v${OP_VERSION}.zip" \
+            -o "${OP_ZIP}"
+          printf '%s  %s\n' "${OP_SHA256}" "${OP_ZIP}" | sha256sum -c -
+          unzip -qo "${OP_ZIP}" op -d /tmp
+          install -m 0755 /tmp/op "${HOME}/.local/bin/op"
+
+          # OpenTofu (install via official setup action or checksum-verified archive)
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Verify SOPS bundles before decrypting
+        run: |
+          set -euo pipefail
+          seal verify --json
+
+      - name: Generate immutable OpenTofu plan via seal run
+        id: plan
+        env:
+          # Scoped read-only 1Password Service Account (<VAULT_OPS> ONLY).
+          # `seal run` strips OP_* before executing `tofu`.
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          ENV_NAME: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          bundle="secrets/${ENV_NAME}/infra.sops.json"
+          plan_file="${RUNNER_TEMP}/tfplan-${ENV_NAME}"
+
+          seal run "${bundle}" -- tofu -chdir="tofu/${ENV_NAME}" init -input=false -no-color
+          seal run "${bundle}" -- tofu -chdir="tofu/${ENV_NAME}" plan -input=false -no-color -out="${plan_file}"
+
+          # Record immutable SHA-256 digest of the plan file for the apply job.
+          plan_sha256="$(sha256sum "${plan_file}" | awk '{print $1}')"
+          echo "plan_sha256=${plan_sha256}" >> "${GITHUB_OUTPUT}"
+          echo "Plan SHA-256 (${ENV_NAME}): ${plan_sha256}"
+
+      # NOTE: OpenTofu plan files can embed sensitive provider attributes.
+      # Keep retention to 1 day, restrict repo read access, or encrypt the plan
+      # file with your Ops public age key before uploading if your plans carry
+      # sensitive values.
+      - name: Upload immutable plan artifact (short retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/tfplan-${{ inputs.environment }}
+          retention-days: 1
+          if-no-files-found: error
+
+  apply:
+    name: Apply (${{ needs.plan.outputs.env_name }})
+    needs: plan
+    # Enforce main-only applies even if workflow_dispatch was triggered on a branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Configure Required Reviewers + `main` deployment branch policy on this Environment.
+    environment: <PROJECT>-${{ needs.plan.outputs.env_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install checksum-verified seal, sops, and op
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.local/bin"
+
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://raw.githubusercontent.com/badmachines/seal/${SEAL_VERSION}/install.sh" \
+            | SEAL_VERSION="${SEAL_VERSION}" SEAL_INSTALL_DIR="${HOME}/.local/bin" sh
+
+          SOPS_BIN="/tmp/sops"
+          SOPS_SHA256="e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64" \
+            -o "${SOPS_BIN}"
+          printf '%s  %s\n' "${SOPS_SHA256}" "${SOPS_BIN}" | sha256sum -c -
+          install -m 0755 "${SOPS_BIN}" "${HOME}/.local/bin/sops"
+
+          OP_ZIP="/tmp/op_linux_amd64_v${OP_VERSION}.zip"
+          OP_SHA256="1a4ee124f17d306bb280916be7cb51b0ff897944f776f2110d2d19b05b54824c"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_amd64_v${OP_VERSION}.zip" \
+            -o "${OP_ZIP}"
+          printf '%s  %s\n' "${OP_SHA256}" "${OP_ZIP}" | sha256sum -c -
+          unzip -qo "${OP_ZIP}" op -d /tmp
+          install -m 0755 /tmp/op "${HOME}/.local/bin/op"
+
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: ${{ env.TOFU_VERSION }}
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ needs.plan.outputs.env_name }}-${{ github.run_id }}
+          path: ${{ runner.temp }}
+
+      - name: Verify SOPS bundles and immutable plan SHA-256
+        env:
+          ENV_NAME: ${{ needs.plan.outputs.env_name }}
+          EXPECTED_PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+        run: |
+          set -euo pipefail
+          seal verify --json
+          plan_file="${RUNNER_TEMP}/tfplan-${ENV_NAME}"
+          printf '%s  %s\n' "${EXPECTED_PLAN_SHA256}" "${plan_file}" | sha256sum -c -
+
+      - name: Apply verified OpenTofu plan via seal run
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          ENV_NAME: ${{ needs.plan.outputs.env_name }}
+        run: |
+          set -euo pipefail
+          bundle="secrets/${ENV_NAME}/infra.sops.json"
+          plan_file="${RUNNER_TEMP}/tfplan-${ENV_NAME}"
+
+          seal run "${bundle}" -- tofu -chdir="tofu/${ENV_NAME}" init -input=false -no-color
+          seal run "${bundle}" -- tofu -chdir="tofu/${ENV_NAME}" apply -input=false -no-color "${plan_file}"
+          rm -f "${plan_file}"
+
+      # Ansible variant (replace the OpenTofu plan/apply steps above when
+      # converging hosts from CI instead of OpenTofu):
+      #
+      # - name: Run Ansible playbook via seal run
+      #   env:
+      #     OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      #     ENV_NAME: ${{ needs.plan.outputs.env_name }}
+      #   run: |
+      #     set -euo pipefail
+      #     seal verify --json
+      #     seal run "secrets/${ENV_NAME}/ansible.sops.json" -- \
+      #       ansible-playbook -i "inventory/${ENV_NAME}.yml" playbooks/site.yml

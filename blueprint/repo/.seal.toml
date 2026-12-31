@@ -1,0 +1,28 @@
+# Drop-in non-secret `seal` repository configuration (Track A).
+#
+# TOML ordering requirement: top-level `parity = [...]` MUST appear BEFORE any
+# `[[keys]]` array-of-tables headers so it is not attached to a `[[keys]]` entry.
+#
+# Replace `<VAULT_TIER0>`, `<VAULT_OPS>`, and item placeholders with the
+# canonical `op://<vault-id>/<item-id>/private key` references printed by
+# `seal keygen`.
+
+parity = [
+  ["secrets/staging/app.sops.json", "secrets/prod/app.sops.json"],
+]
+
+[[keys]]
+path_regex = "^secrets/tier0/.*\\.sops\\.(json|yaml|yml)$"
+op_ref = "op://<VAULT_TIER0>/<RECOVERY_AGE_KEY_ITEM>/private key"
+
+[[keys]]
+path_regex = "^secrets/staging/.*\\.sops\\.(json|yaml|yml)$"
+op_ref = "op://<VAULT_OPS>/<CI_STAGING_AGE_KEY_ITEM>/private key"
+
+[[keys]]
+path_regex = "^secrets/prod/.*\\.sops\\.(json|yaml|yml)$"
+op_ref = "op://<VAULT_OPS>/<CI_PROD_AGE_KEY_ITEM>/private key"
+
+[[keys]]
+path_regex = "^secrets/ops/.*\\.sops\\.(json|yaml|yml)$"
+op_ref = "op://<VAULT_OPS>/<OPS_AGE_KEY_ITEM>/private key"

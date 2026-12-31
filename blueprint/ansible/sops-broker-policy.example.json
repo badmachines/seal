@@ -1,0 +1,190 @@
+{
+  "$comment": "Generic example of /etc/sops-access/policy.json (0644 root:root) rendered by Ansible for the command-allowlisted root secret broker and `seal`. Replace <ORG>, <PROJECT>, <VAULT_OPS>, and profile paths before deploying.",
+  "schema_version": 1,
+  "runtime": {
+    "user": "dev",
+    "home": "/home/dev",
+    "sops_binary": "/usr/local/libexec/sops-access/sops",
+    "op_binary": "/usr/local/libexec/sops-access/op",
+    "host_key_file": "/etc/sops/host/age.key",
+    "controller_op_token_file": "/etc/sops/controller/op-service-account.token",
+    "controller_op_ref": "op://<VAULT_OPS>/<OPS_AGE_KEY_ITEM>/private key",
+    "profiles_directory": "/etc/sops-access/profiles"
+  },
+  "company_users": {
+    "dev": "<ORG>"
+  },
+  "command_policy": {
+    "enforce_before_decrypt": true,
+    "max_env_peel_depth": 2,
+    "forbid_symlinks": true,
+    "forbid_group_or_world_writable": true,
+    "forbidden_temp_prefixes": [
+      "/tmp",
+      "/var/tmp",
+      "/dev/shm"
+    ],
+    "allowed_repo_roots": [
+      "/home/dev/src/github.com/<ORG>",
+      "/home/dev/worktrees/github.com/<ORG>"
+    ],
+    "hard_denied_basenames": [
+      "printenv",
+      "dash",
+      "zsh",
+      "fish",
+      "csh",
+      "tcsh",
+      "ksh",
+      "ash",
+      "cat",
+      "head",
+      "tail",
+      "jq",
+      "awk",
+      "gawk",
+      "mawk",
+      "nawk",
+      "sed",
+      "grep",
+      "egrep",
+      "fgrep",
+      "rg",
+      "base64",
+      "base32",
+      "strings",
+      "xxd",
+      "od",
+      "hexdump",
+      "curl",
+      "wget",
+      "nc",
+      "ncat",
+      "netcat",
+      "socat",
+      "ssh",
+      "scp",
+      "sftp",
+      "rsync",
+      "tee",
+      "dd",
+      "cp",
+      "mv",
+      "ln",
+      "chmod",
+      "chown",
+      "perl",
+      "php",
+      "lua",
+      "node",
+      "deno",
+      "eval",
+      "exec",
+      "xargs",
+      "find"
+    ],
+    "forbidden_interpreter_eval_flags": [
+      "-c",
+      "-e",
+      "--eval",
+      "-m",
+      "-E",
+      "-r",
+      "-p",
+      "--print",
+      "-i",
+      "--interactive",
+      "-"
+    ],
+    "safe_peeled_env_vars": [
+      "LC_ALL",
+      "LANG",
+      "TERM",
+      "NO_COLOR",
+      "FORCE_COLOR",
+      "TF_IN_AUTOMATION",
+      "TF_INPUT",
+      "TF_DATA_DIR",
+      "ANSIBLE_VERBOSITY",
+      "ANSIBLE_FORCE_COLOR"
+    ],
+    "forbidden_env_var_exact": [
+      "PATH",
+      "HOME",
+      "SHELL",
+      "USER",
+      "LOGNAME",
+      "NODE_OPTIONS",
+      "BASH_ENV",
+      "ENV",
+      "IFS",
+      "GCONV_PATH"
+    ],
+    "forbidden_env_var_prefixes": [
+      "LD_",
+      "DYLD_",
+      "RUBY",
+      "PYTHON",
+      "SOPS_",
+      "AGE_",
+      "OP_",
+      "SEAL_",
+      "INFISICAL_",
+      "BASH_FUNC_"
+    ]
+  },
+  "profiles": {
+    "acme-observability": {
+      "company": "<ORG>",
+      "source": "secrets/ops/acme-observability.sops.json",
+      "allowed_commands": [
+        {
+          "kind": "exact_binary",
+          "path": "/usr/local/bin/mcp-grafana",
+          "allow_symlink": true,
+          "allowed_real_prefixes": [
+            "/opt/mcp-grafana/",
+            "/usr/local/bin/"
+          ],
+          "exact_args": [
+            "-t",
+            "stdio",
+            "--disable-write"
+          ]
+        },
+        {
+          "kind": "mise_mcp_remote",
+          "allowed_urls": [
+            "https://observability.example.com/api/public/mcp"
+          ]
+        }
+      ]
+    },
+    "acme-staging": {
+      "company": "<ORG>",
+      "source": "secrets/staging/app.sops.json",
+      "allowed_commands": [
+        {
+          "kind": "repo_script",
+          "runners": [
+            "direct",
+            "python3",
+            "uv_frozen_python",
+            "sh",
+            "bash"
+          ]
+        }
+      ]
+    },
+    "acme-deploy-prod": {
+      "company": "<ORG>",
+      "source": "secrets/prod/deploy.sops.json",
+      "allowed_commands": [
+        {
+          "kind": "deploy_exec",
+          "path": "/usr/local/libexec/sops-access/acme-deploy-exec"
+        }
+      ]
+    }
+  }
+}

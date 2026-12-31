@@ -1,0 +1,9 @@
+# Drop-in pinned toolchain configuration for SOPS + age + 1Password + seal.
+# Install tools locally with: `mise install`
+
+[tools]
+"github:badmachines/seal" = "0.6.0"
+sops = "3.13.3"
+age = "1.4.0"
+"1password-cli" = "2.44.0"
+gitleaks = "8.30.1"

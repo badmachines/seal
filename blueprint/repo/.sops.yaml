@@ -1,0 +1,71 @@
+# Drop-in SOPS configuration template (`seal` blueprint — Track A).
+#
+# Replace every placeholder below with real public age keys generated via:
+#   seal keygen --op-vault "<VAULT_TIER0>" --op-title "<RECOVERY_AGE_KEY_ITEM>"
+#   seal keygen --op-vault "<VAULT_OPS>"   --op-title "<OPS_AGE_KEY_ITEM>"
+#   age-plugin-se keygen --access-control=any-biometry-or-passcode \
+#     --recipient-type=tag -o ~/.config/sops/age/se-identity.txt
+#
+# Placeholders intentionally fail `seal verify` and `verify-sops-recipients.py`
+# until replaced with valid Bech32 recipients.
+#
+# Recipient format reference:
+#   - Classic X25519 (62 chars):   age1<58-bech32-chars>
+#   - Tagged Secure Enclave (67):  age1tag1<59-bech32-chars> (native Linux sops encrypt/rekey!)
+#   - NEVER paste AGE-SECRET-KEY-1... or AGE-PLUGIN-... private keys into Git!
+
+keys:
+  # Tier-0 master recovery key in <VAULT_TIER0> (human-only, Touch ID).
+  # Mandatory recipient on EVERY bundle so no laptop loss can cause lockout.
+  recovery: &recovery "age1<58-char-bech32-recovery-public-key>"
+
+  # Optional hardware-bound macOS Secure Enclave key (--recipient-type=tag).
+  # Works natively on Linux sops with zero plugins; ALWAYS pair with *recovery.
+  # Remove this anchor (and *tier0_se below) if you do not use Secure Enclave.
+  tier0_se: &tier0_se "age1tag1<59-char-bech32-secure-enclave-tag-key>"
+
+  # Scoped operational / automation keys in <VAULT_OPS> (read-only SA).
+  # NEVER add *ops, *ci_staging, or *ci_prod to Tier-0 bundles.
+  ops: &ops "age1<58-char-bech32-ops-public-key>"
+  ci_staging: &ci_staging "age1<58-char-bech32-ci-staging-public-key>"
+  ci_prod: &ci_prod "age1<58-char-bech32-ci-prod-public-key>"
+
+creation_rules:
+  # 1. Tier-0 secrets (cloud root IAM, DNS/TLS admin, tailnet control plane,
+  #    backup recovery): strictly human-only. Zero Ops or CI recipients.
+  - path_regex: '^secrets/tier0/.*\.sops\.(json|yaml|yml)$'
+    key_groups:
+      - age:
+          - *recovery
+          - *tier0_se
+
+  # 2. Staging runtime & infrastructure bundles.
+  - path_regex: '^secrets/staging/.*\.sops\.(json|yaml|yml)$'
+    key_groups:
+      - age:
+          - *recovery
+          - *ops
+          - *ci_staging
+
+  # 3. Production runtime & infrastructure bundles.
+  - path_regex: '^secrets/prod/.*\.sops\.(json|yaml|yml)$'
+    key_groups:
+      - age:
+          - *recovery
+          - *ops
+          - *ci_prod
+
+  # 4. Shared operational / host profile bundles (Track C workboxes/controllers).
+  - path_regex: '^secrets/ops/.*\.sops\.(json|yaml|yml)$'
+    key_groups:
+      - age:
+          - *recovery
+          - *ops
+
+  # 5. Fail-closed catch-all: any unclassified bundle defaults to Tier-0
+  #    human-only recipients until explicitly routed into an Ops/CI rule.
+  - path_regex: '\.sops\.(json|yaml|yml)$'
+    key_groups:
+      - age:
+          - *recovery
+          - *tier0_se

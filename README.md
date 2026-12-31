@@ -142,6 +142,14 @@ seal --skill
 mkdir -p ~/.agents/skills/seal && seal --skill > ~/.agents/skills/seal/SKILL.md
 ```
 
+## Org & Infrastructure Adoption Blueprint
+
+Point any coding agent or platform engineer at [`blueprint/`](https://github.com/badmachines/seal/tree/main/blueprint) to roll out the complete hardened SOPS + `age` + 1Password + `seal` setup for a new repository or organization:
+
+- **Track A (Repo):** Drop-in `.sops.yaml`, `.seal.toml`, `mise.toml`, and standalone `verify-sops-recipients.py` validator + unit tests.
+- **Track A + B (Repo + GitHub Actions CI):** Zero-secret PR gate (`sops-verify.yml`) and protected-Environment apply workflow (`infra-apply.yml`) with immutable plan SHA verification.
+- **Track A + B + C (+ Hardened Linux Hosts & Tailscale SSH):** 4-stage zero-lockout `ops` vs `dev` cutover runbook, declarative Tailscale SSH ACL + offline `tofu test` suite, and command-allowlisted root secret broker policy schema.
+
 ## Development
 
 ```sh
