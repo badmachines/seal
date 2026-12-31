@@ -22,9 +22,14 @@ installed binary; `seal --skill` prints this document verbatim.
 
 ## Security Invariants
 
-- **Never put secrets in argv or output:** Pass secret values only via
-  `--stdin`, `--value-file`, `import-op`, `deliver`, or hidden TTY prompts.
-  Never print or request plaintext secret values.
+- **Never put secrets in argv, CLI positional args, or remote command lines:**
+  Pass secret values only via `--stdin`, `--value-file`, `import-op`,
+  `deliver`, env vars, or hidden TTY prompts — never as positional args to
+  `ssh`, `docker exec`, or subcommands (e.g., a Postgres URL with
+  `?sslmode=verify-full` in an `ssh` arg triggers remote `zsh` glob failure
+  and echoes the full password to stderr/transcripts, and leaks via `ps` and
+  shell/sudo logs). Keep `ssh`, `sh -c`, and `bash -c` hard-denied under
+  secret brokers.
 - **Never read raw secret material:** Do not open `.env` files, raw `age`
   private key files (`keys.txt`), or decrypted dumps.
 - **Inspect without decrypting first:** `list`, `keys`, `diff`, `verify`,
@@ -146,3 +151,11 @@ accidental private key material.
   exits non-zero on encryption, MAC, recipient, or parity failure; `check`
   exits non-zero only when `sops` is missing (broken `.sops.yaml`/`.seal.toml`
   are reported in `sops_config.ok`/`seal_config.ok` while exiting `0`).
+
+## Full Org & Infrastructure Blueprint
+
+When adopting `seal` across a new repository, CI pipeline, or hardened Linux
+fleet, follow the agent-executable playbook and drop-in templates at
+`https://github.com/badmachines/seal/tree/main/blueprint` (Track A repo setup,
+Track B GitHub Actions CI, and Track C `ops` admin cutover + Tailscale SSH ACL
++ command-allowlisted root broker).

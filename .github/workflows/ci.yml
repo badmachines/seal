@@ -44,6 +44,12 @@ jobs:
         run: |
           sh -n install.sh
           shellcheck install.sh
+      - name: Validate blueprint templates, tests, and public hygiene
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null \
+            || python3 -m pip install --quiet --user pyyaml
+          python3 scripts/validate-blueprint.py
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   test-macos:
