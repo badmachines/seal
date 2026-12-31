@@ -57,7 +57,8 @@ seal verify --json  # encryption, sops.mac, .sops.yaml recipients, .seal.toml pa
 | Command | Purpose | Decrypts? |
 |---|---|---|
 | `seal check` | Verify `sops`/`age`/`op`, active age key source, `OP_SERVICE_ACCOUNT_TOKEN`, user config, `.sops.yaml`, `.seal.toml`, broker policy | No |
-| `seal init [--mode op\|file\|ambient] [--op-ref <ref>] [--key-file <path>] [--force]` | Write non-secret `~/.config/seal/config.toml` (`0700`/`0600`) | No |
+| `seal init [--mode op\|file\|ambient\|broker] [...]` | Write `~/.config/seal/config.toml` or (as root with `--mode broker --user <USER>`) bootstrap `/etc/seal/broker.toml` + `visudo`-checked sudoers | No |
+| `seal broker <check\|list\|run\|exec\|set\|unset\|deliver>` | Root-gated broker: validate/list `/etc/seal/broker.toml`, run policy-allowlisted commands with privilege drop, or opt-in controller writes (`allow_write = true`) | `run`/`exec`/writes |
 | `seal list [--bundles]` | List host broker profiles (default) or repo SOPS bundles (`--bundles`) | No |
 | `seal keys <bundle\|profile>` | Print secret key names only for a bundle path or broker profile | No |
 | `seal diff <left> <right>` | Compare key names between two bundles/profiles (exits non-zero on drift) | No |
@@ -68,7 +69,7 @@ seal verify --json  # encryption, sops.mac, .sops.yaml recipients, .seal.toml pa
 | `seal unset <bundle> <KEY> [--if-exists]` | Remove a key from an existing bundle | Yes |
 | `seal rekey [paths...]` | Re-encrypt data keys for bundles drifted from `.sops.yaml` (idempotent) | Drifted only |
 | `seal keygen --op-vault <VAULT> --op-title <TITLE>` | Generate X25519 `age` keypair in zeroized RAM into 1Password (prints public key + `op_ref`) | No |
-| `seal run <bundle\|profile[,...]> [--only K1,K2] -- <cmd...>` | Run command with scoped env from a positional bundle path (decrypted in memory) or host broker profile(s) (`--only` local only) | Local / broker |
+| `seal run <bundle\|profile[,...]> [--only K1,K2] -- <cmd...>` | Run command with scoped env from a positional bundle path or host broker profile(s) (delegates to `seal broker run` when `/etc/seal/broker.toml` exists) | Local / broker |
 | `seal run --bundle <path> [--bundle ...] [--only K1,K2] -- <cmd...>` | Decrypt one or more local bundles in memory and exec command with scoped env | Yes |
 | `seal update [--check] [--version <TAG>]` | Check for or install a checksum-verified release update (refuses to mutate mise/Homebrew/Cargo installs) | No |
 | `seal completions <bash\|zsh\|fish\|powershell>` | Print shell completion script | No |
@@ -155,7 +156,7 @@ accidental private key material.
 ## Full Org & Infrastructure Blueprint
 
 When adopting `seal` across a new repository, CI pipeline, or hardened Linux
-fleet, follow the agent-executable playbook and drop-in templates at
-`https://github.com/badmachines/seal/tree/main/blueprint` (Track A repo setup,
-Track B GitHub Actions CI, and Track C `ops` admin cutover + Tailscale SSH ACL
-+ command-allowlisted root broker).
+fleet, follow `https://github.com/badmachines/seal/tree/main/blueprint`
+(Track A repo, Track B CI, Track C `sudo seal init --mode broker --user dev` +
+`ops` cutover + Tailscale SSH ACL, and Track C+ local credential-injecting
+Streamable HTTP `mcp-proxy` via `seal broker run` + controller `allow_write`).

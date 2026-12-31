@@ -38,7 +38,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SEAL_VERSION: v0.6.0
+  SEAL_VERSION: v0.7.0
   SOPS_VERSION: "3.13.3"
   OP_VERSION: "2.44.0"
   TOFU_VERSION: "1.9.0"

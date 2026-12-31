@@ -2,14 +2,13 @@
 """Validate `blueprint/` templates, syntax, unit tests, links, and public hygiene.
 
 Runs in GitHub Actions CI (`ci.yml`) and locally before merging changes to
-`blueprint/`. Uses Python 3.11+ standard library (`tomllib`, `json`, `ast`,
+`blueprint/`. Uses Python 3.11+ standard library (`tomllib`, `ast`,
 `unittest`) plus PyYAML (`pyyaml`).
 """
 
 from __future__ import annotations
 
 import ast
-import json
 import pathlib
 import re
 import sys
@@ -17,6 +16,8 @@ import tomllib
 import unittest
 
 import yaml
+
+TomlValue = str | int | float | bool | list["TomlValue"] | dict[str, "TomlValue"]
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BLUEPRINT_DIR = REPO_ROOT / "blueprint"
@@ -30,11 +31,13 @@ YAML_FILES = (
 TOML_FILES = (
     BLUEPRINT_DIR / "repo" / ".seal.toml",
     BLUEPRINT_DIR / "repo" / "mise.toml",
+    BLUEPRINT_DIR / "ansible" / "broker.toml.example",
 )
 
-JSON_FILES = (
-    BLUEPRINT_DIR / "ansible" / "sops-broker-policy.example.json",
-)
+MCP_PROXY_DIR = BLUEPRINT_DIR / "ansible" / "mcp-proxy"
+CADDYFILE_EXAMPLE = MCP_PROXY_DIR / "Caddyfile.example"
+CADDY_SERVICE_EXAMPLE = MCP_PROXY_DIR / "mcp-proxy-caddy.service.example"
+GRAFANA_SERVICE_EXAMPLE = MCP_PROXY_DIR / "mcp-grafana@.service.example"
 
 PYTHON_FILES = (
     BLUEPRINT_DIR / "repo" / "scripts" / "verify-sops-recipients.py",
@@ -55,7 +58,10 @@ REQUIRED_BLUEPRINT_FILES = (
     BLUEPRINT_DIR / "tofu-tailscale" / "ops-ssh-acl.tf",
     BLUEPRINT_DIR / "tofu-tailscale" / "ops-ssh-acl.tftest.hcl",
     BLUEPRINT_DIR / "ansible" / "ops-admin-cutover.md",
-    BLUEPRINT_DIR / "ansible" / "sops-broker-policy.example.json",
+    BLUEPRINT_DIR / "ansible" / "broker.toml.example",
+    CADDYFILE_EXAMPLE,
+    CADDY_SERVICE_EXAMPLE,
+    GRAFANA_SERVICE_EXAMPLE,
 )
 
 # Structural hygiene patterns that must NEVER appear in public blueprint files.
@@ -65,7 +71,10 @@ REAL_AGE_PUB_RE = re.compile(
 REAL_AGE_SECRET_RE = re.compile(r"AGE-SECRET-KEY-1[A-Z0-9]{58}")
 REAL_OP_ID_REF_RE = re.compile(r"op://[a-z2-7]{26}/[a-z2-7]{26}/")
 REAL_TS_NET_RE = re.compile(r"\b([a-z0-9-]+)\.ts\.net\b", re.IGNORECASE)
-EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,})\b"
+)
 SECRET_TOKEN_RE = re.compile(
     r"\b(?:ops_eyJ[A-Za-z0-9._-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
 )
@@ -73,6 +82,28 @@ MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)")
 
 ALLOWED_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net"})
 ALLOWED_TS_TAILNETS = frozenset({"example", "tailnet-example"})
+SYSTEMD_UNIT_SUFFIXES = (".service", ".socket", ".timer", ".target")
+
+REQUIRED_SYSTEMD_DIRECTIVES = (
+    "CapabilityBoundingSet=CAP_SETUID CAP_SETGID",
+    "ProtectSystem=strict",
+    "ProtectHome=yes",
+    "PrivateTmp=yes",
+    "NoNewPrivileges=yes",
+    "LimitCORE=0",
+    "ExecStart=/usr/local/bin/seal broker run --only ",
+)
+
+REQUIRED_CADDYFILE_DIRECTIVES = (
+    "admin off",
+    "auto_https off",
+    "persist_config off",
+    "handle /healthz",
+    "handle /mcp",
+    "flush_interval -1",
+    "header_up Host {upstream_hostport}",
+    "header_up Authorization {$EXAMPLE_MCP_AUTHORIZATION}",
+)
 
 
 def _check_required_files(errors: list[str]) -> None:
@@ -81,6 +112,11 @@ def _check_required_files(errors: list[str]) -> None:
         for path in REQUIRED_BLUEPRINT_FILES
         if not path.is_file()
     )
+    legacy_json = BLUEPRINT_DIR / "ansible" / "sops-broker-policy.example.json"
+    if legacy_json.exists():
+        errors.append(
+            f"legacy file must be removed: {legacy_json.relative_to(REPO_ROOT)}"
+        )
 
 
 def _check_yaml_files(errors: list[str]) -> None:
@@ -100,6 +136,57 @@ def _check_yaml_files(errors: list[str]) -> None:
             rules = data.get("creation_rules")
             if not isinstance(rules, list) or len(rules) < 3:
                 errors.append(f"{rel}: expected at least 3 creation_rules")
+
+
+def _check_broker_toml(rel: str, data: dict[str, TomlValue], errors: list[str]) -> None:
+    if data.get("schema_version") != 1:
+        errors.append(f"{rel}: schema_version must be 1")
+
+    for section in ("runtime", "policy", "profiles", "bundles"):
+        if not isinstance(data.get(section), dict):
+            errors.append(f"{rel}: missing required [{section}] table")
+
+    runtime = data.get("runtime")
+    if isinstance(runtime, dict):
+        for field in ("target_user", "target_home", "sops_binary"):
+            if not isinstance(runtime.get(field), str) or not runtime[field]:
+                errors.append(f"{rel}: runtime.{field} must be a non-empty string")
+        if runtime.get("no_new_privs") is not True:
+            errors.append(f"{rel}: runtime.no_new_privs must be true")
+
+    profiles = data.get("profiles")
+    if isinstance(profiles, dict):
+        if not profiles:
+            errors.append(f"{rel}: [profiles] must declare at least one profile")
+        has_mcp_proxy_service = False
+        for name, spec in profiles.items():
+            if not isinstance(spec, dict):
+                errors.append(f"{rel}: profiles.{name} must be a table")
+                continue
+            if not isinstance(spec.get("bundle"), str) or not spec["bundle"].startswith("/"):
+                errors.append(f"{rel}: profiles.{name}.bundle must be an absolute path")
+            allowed_cmds = spec.get("allowed_commands")
+            if not isinstance(allowed_cmds, list) or not allowed_cmds:
+                errors.append(
+                    f"{rel}: profiles.{name}.allowed_commands must be non-empty"
+                )
+            if (
+                spec.get("allowed_callers") == ["root"]
+                and spec.get("target_user") == "mcp-proxy"
+            ):
+                has_mcp_proxy_service = True
+        if not has_mcp_proxy_service:
+            errors.append(
+                f"{rel}: must include at least one mcp-proxy service profile "
+                "(allowed_callers = ['root'], target_user = 'mcp-proxy')"
+            )
+
+    bundles = data.get("bundles")
+    if isinstance(bundles, dict):
+        if bundles.get("enabled") is not False or bundles.get("allow_write") is not False:
+            errors.append(
+                f"{rel}: [bundles] must default to enabled = false and allow_write = false"
+            )
 
 
 def _check_toml_files(errors: list[str]) -> None:
@@ -130,51 +217,29 @@ def _check_toml_files(errors: list[str]) -> None:
             tools = data.get("tools")
             if not isinstance(tools, dict) or "github:badmachines/seal" not in tools:
                 errors.append(f"{rel}: must pin github:badmachines/seal under [tools]")
+        elif path.name == "broker.toml.example":
+            _check_broker_toml(rel, data, errors)
 
 
-def _check_broker_profiles(
-    rel: str,
-    profiles: dict[str, dict[str, str | list[dict[str, str]]]],
-    errors: list[str],
-) -> None:
-    for name, spec in profiles.items():
-        if not isinstance(spec, dict):
-            errors.append(f"{rel}: profile {name!r} must be an object")
-            continue
+def _check_mcp_proxy_templates(errors: list[str]) -> None:
+    caddy_rel = CADDYFILE_EXAMPLE.relative_to(REPO_ROOT).as_posix()
+    caddy_text = CADDYFILE_EXAMPLE.read_text(encoding="utf-8")
+    errors.extend(
+        f"{caddy_rel}: missing required directive {directive!r}"
+        for directive in REQUIRED_CADDYFILE_DIRECTIVES
+        if directive not in caddy_text
+    )
+    if "403" not in caddy_text or "Origin" not in caddy_text:
+        errors.append(f"{caddy_rel}: must include Host/Origin 403 guards")
+
+    for unit_path in (CADDY_SERVICE_EXAMPLE, GRAFANA_SERVICE_EXAMPLE):
+        rel = unit_path.relative_to(REPO_ROOT).as_posix()
+        text = unit_path.read_text(encoding="utf-8")
         errors.extend(
-            f"{rel}: profile {name!r} missing {field!r}"
-            for field in ("company", "source", "allowed_commands")
-            if field not in spec
+            f"{rel}: missing required systemd directive {directive!r}"
+            for directive in REQUIRED_SYSTEMD_DIRECTIVES
+            if directive not in text
         )
-        allowed = spec.get("allowed_commands")
-        if not isinstance(allowed, list) or not allowed:
-            errors.append(f"{rel}: profile {name!r} must have non-empty allowed_commands")
-
-
-def _check_json_files(errors: list[str]) -> None:
-    for path in JSON_FILES:
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as err:
-            errors.append(f"{rel}: JSON parse error: {err}")
-            continue
-
-        if not isinstance(data, dict):
-            errors.append(f"{rel}: expected JSON object at root")
-            continue
-
-        runtime = data.get("runtime")
-        if not isinstance(runtime, dict) or not isinstance(
-            runtime.get("profiles_directory"), str
-        ):
-            errors.append(f"{rel}: runtime.profiles_directory string is required by seal")
-
-        profiles = data.get("profiles")
-        if not isinstance(profiles, dict) or not profiles:
-            errors.append(f"{rel}: profiles mapping must be non-empty")
-            continue
-        _check_broker_profiles(rel, profiles, errors)
 
 
 def _check_python_files(errors: list[str]) -> None:
@@ -237,6 +302,7 @@ def _check_public_hygiene(errors: list[str]) -> None:
             f"{rel}: non-example email domain found: {match.group(0)!r}"
             for match in EMAIL_RE.finditer(text)
             if match.group(1).lower() not in ALLOWED_EMAIL_DOMAINS
+            and not match.group(1).lower().endswith(SYSTEMD_UNIT_SUFFIXES)
         )
 
 
@@ -266,7 +332,7 @@ def main() -> int:
     if not errors:
         _check_yaml_files(errors)
         _check_toml_files(errors)
-        _check_json_files(errors)
+        _check_mcp_proxy_templates(errors)
         _check_python_files(errors)
         _check_markdown_links(errors)
         _check_public_hygiene(errors)

@@ -3681,3 +3681,49 @@ fn end_to_end_run_positional_target_disambiguation_and_uninit_guardrail() {
     assert!(!uninit.status.success());
     assert!(String::from_utf8_lossy(&uninit.stderr).contains("seal is not initialized"));
 }
+
+#[test]
+fn blueprint_broker_toml_example_parses_against_schema_v1() {
+    let path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/blueprint/ansible/broker.toml.example"
+    ));
+    let content = fs::read_to_string(path).expect("read blueprint/ansible/broker.toml.example");
+    let cfg = seal::broker::config::BrokerConfig::parse(&content, path).expect(
+        "blueprint/ansible/broker.toml.example must parse cleanly with BrokerConfig::parse",
+    );
+
+    assert_eq!(
+        cfg.schema_version,
+        seal::broker::config::BROKER_SCHEMA_VERSION
+    );
+    assert_eq!(cfg.runtime.target_user, "dev");
+    assert!(cfg.runtime.no_new_privs);
+    assert!(!cfg.bundles.enabled);
+    assert!(!cfg.bundles.allow_write);
+
+    let mcp = cfg
+        .profiles
+        .get("acme-mcp")
+        .expect("acme-mcp profile must exist");
+    assert_eq!(mcp.target_user.as_deref(), Some("mcp-proxy"));
+    assert_eq!(
+        mcp.allowed_callers.as_deref(),
+        Some(&["root".to_owned()][..])
+    );
+
+    let obs = cfg
+        .profiles
+        .get("acme-observability")
+        .expect("acme-observability profile must exist");
+    assert_eq!(obs.target_user.as_deref(), Some("mcp-proxy"));
+    assert_eq!(
+        obs.allowed_callers.as_deref(),
+        Some(&["root".to_owned()][..])
+    );
+
+    assert!(
+        cfg.profiles.contains_key("acme-staging"),
+        "acme-staging dev profile must exist"
+    );
+}
