@@ -3331,7 +3331,7 @@ fn cli_skill_flag_emits_verbatim_skill_md_without_initializing() {
             .lines()
             .any(|line| line.trim_start().starts_with("description:"))
     );
-    assert!(!body.trim().is_empty());
+    assert_ne!(body.trim(), "");
 
     let line_count = text.lines().count();
     assert!(
