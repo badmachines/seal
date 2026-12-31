@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 use seal::broker::{
     DEFAULT_BROKER_CONFIG_PATH, DEFAULT_BROKER_SEAL_BIN, DEFAULT_BROKER_SUDOERS_PATH,
 };
 use seal::model::{OpItemSegment, OpReference, SecretName, UserConfigMode, VersionTag};
+use seal::ops::DEFAULT_SECRETS_DIR;
 use seal::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH};
 
 /// CLI value-enum wrapper for `seal init --mode` (keeps `libseal` free of `clap`).
@@ -22,6 +23,8 @@ pub enum InitModeArg {
     Ambient,
     /// Bootstrap root-owned `/etc/seal/broker.toml` and `visudo`-verified sudoers drop-in.
     Broker,
+    /// Bootstrap a repository with `.sops.yaml`, `.seal.toml`, `mise.toml`, CI workflow, and `secrets/.gitkeep`.
+    Repo,
 }
 
 impl TryFrom<InitModeArg> for UserConfigMode {
@@ -32,7 +35,7 @@ impl TryFrom<InitModeArg> for UserConfigMode {
             InitModeArg::Op => Ok(Self::Op),
             InitModeArg::File => Ok(Self::File),
             InitModeArg::Ambient => Ok(Self::Ambient),
-            InitModeArg::Broker => Err(()),
+            InitModeArg::Broker | InitModeArg::Repo => Err(()),
         }
     }
 }
@@ -103,75 +106,127 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+/// CLI arguments for `seal init --mode broker`.
+#[derive(Debug, Args)]
+pub struct BrokerInitCliArgs {
+    /// Target non-root user dropped to by `seal broker` (required with `--mode broker`).
+    #[arg(long = "user", value_name = "USER")]
+    pub user: Option<String>,
+
+    /// Path to the root-owned `seal` binary referenced in sudoers (`--mode broker`).
+    #[arg(
+        long = "seal-bin",
+        value_name = "PATH",
+        default_value = DEFAULT_BROKER_SEAL_BIN
+    )]
+    pub seal_bin: PathBuf,
+
+    /// Optional host `age` private key file path written into `broker.toml` (`--mode broker`).
+    #[arg(long = "host-key-file", value_name = "PATH")]
+    pub host_key_file: Option<PathBuf>,
+
+    /// Optional 1Password Service Account token file path written into `broker.toml` (`--mode broker`).
+    #[arg(long = "op-token-file", value_name = "PATH")]
+    pub op_token_file: Option<PathBuf>,
+
+    /// Repository root added to `[policy].allowed_repo_roots` (`--mode broker`, repeatable).
+    #[arg(long = "repo-root", value_name = "PATH")]
+    pub repo_roots: Vec<PathBuf>,
+
+    /// Target path for `broker.toml` (`--mode broker`).
+    #[arg(
+        long = "config",
+        value_name = "PATH",
+        default_value = DEFAULT_BROKER_CONFIG_PATH
+    )]
+    pub config: PathBuf,
+
+    /// Target path for the managed sudoers drop-in (`--mode broker`).
+    #[arg(
+        long = "sudoers",
+        value_name = "PATH",
+        default_value = DEFAULT_BROKER_SUDOERS_PATH
+    )]
+    pub sudoers: PathBuf,
+
+    /// Skip writing `/etc/sudoers.d/90-seal-broker` (`--mode broker`).
+    #[arg(long = "no-sudoers")]
+    pub no_sudoers: bool,
+}
+
+/// CLI arguments for `seal init --mode repo`.
+#[derive(Debug, Args)]
+pub struct RepoInitCliArgs {
+    /// Comma-separated environment slugs to configure (`--mode repo`, default: `staging,prod`).
+    #[arg(long = "envs", value_name = "CSV")]
+    pub envs: Option<String>,
+
+    /// Public Tier-0 master recovery `age` recipient (`--mode repo`).
+    #[arg(long = "recovery-key", value_name = "PUBKEY")]
+    pub recovery_key: Option<String>,
+
+    /// Optional hardware Secure Enclave `age` recipient added to Tier-0 rules (`--mode repo`).
+    #[arg(long = "tier0-se-key", value_name = "PUBKEY")]
+    pub tier0_se_key: Option<String>,
+
+    /// Public Ops `age` recipient (`--mode repo`).
+    #[arg(long = "ops-key", value_name = "PUBKEY")]
+    pub ops_key: Option<String>,
+
+    /// 1Password Tier-0 vault name or ID written into `.seal.toml` (`--mode repo`, default: `<VAULT_TIER0>`).
+    #[arg(long = "vault-tier0", value_name = "NAME_OR_ID")]
+    pub vault_tier0: Option<String>,
+
+    /// 1Password Ops vault name or ID written into `.seal.toml` (`--mode repo`, default: `<VAULT_OPS>`).
+    #[arg(long = "vault-ops", value_name = "NAME_OR_ID")]
+    pub vault_ops: Option<String>,
+
+    /// Pinned `seal` release tag written into `mise.toml` and CI workflow (`--mode repo`).
+    #[arg(long = "seal-version", value_name = "TAG")]
+    pub seal_version: Option<VersionTag>,
+
+    /// Skip writing `.github/workflows/sops-verify.yml` (`--mode repo`).
+    #[arg(long = "no-ci")]
+    pub no_ci: bool,
+}
+
+/// Combined CLI arguments for `seal init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Initialization mode (`op`, `file`, `ambient`, `broker`, or `repo`). Omit on a TTY for interactive user setup.
+    #[arg(long, value_enum)]
+    pub mode: Option<InitModeArg>,
+
+    /// Optional default 1Password `op://` reference (valid with `--mode op` or `--mode broker`).
+    #[arg(long = "op-ref", value_name = "OP_REF")]
+    pub op_ref: Option<OpReference>,
+
+    /// Path to local `age` private key file (required with `--mode file`).
+    #[arg(long = "key-file", value_name = "PATH")]
+    pub key_file: Option<PathBuf>,
+
+    /// Host broker bootstrap options (`--mode broker`).
+    #[command(flatten)]
+    pub broker: BrokerInitCliArgs,
+
+    /// Repository scaffold options (`--mode repo`).
+    #[command(flatten)]
+    pub repo: RepoInitCliArgs,
+
+    /// Overwrite existing target file(s) without failing or prompting.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Validate inputs and render planned files without touching the filesystem (`--mode broker` or `--mode repo`).
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
 /// Supported `seal` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Initialize user-level `seal` preferences or bootstrap host `seal broker` (`--mode broker`).
-    Init {
-        /// Initialization mode (`op`, `file`, `ambient`, or `broker`). Omit on a TTY for interactive user setup.
-        #[arg(long, value_enum)]
-        mode: Option<InitModeArg>,
-
-        /// Optional default 1Password `op://` reference (valid with `--mode op` or `--mode broker`).
-        #[arg(long = "op-ref", value_name = "OP_REF")]
-        op_ref: Option<OpReference>,
-
-        /// Path to local `age` private key file (required with `--mode file`).
-        #[arg(long = "key-file", value_name = "PATH")]
-        key_file: Option<PathBuf>,
-
-        /// Target non-root user dropped to by `seal broker` (required with `--mode broker`).
-        #[arg(long = "user", value_name = "USER")]
-        user: Option<String>,
-
-        /// Path to the root-owned `seal` binary referenced in sudoers (`--mode broker`).
-        #[arg(
-            long = "seal-bin",
-            value_name = "PATH",
-            default_value = DEFAULT_BROKER_SEAL_BIN
-        )]
-        seal_bin: PathBuf,
-
-        /// Optional host `age` private key file path written into `broker.toml` (`--mode broker`).
-        #[arg(long = "host-key-file", value_name = "PATH")]
-        host_key_file: Option<PathBuf>,
-
-        /// Optional 1Password Service Account token file path written into `broker.toml` (`--mode broker`).
-        #[arg(long = "op-token-file", value_name = "PATH")]
-        op_token_file: Option<PathBuf>,
-
-        /// Repository root added to `[policy].allowed_repo_roots` (`--mode broker`, repeatable).
-        #[arg(long = "repo-root", value_name = "PATH")]
-        repo_roots: Vec<PathBuf>,
-
-        /// Target path for `broker.toml` (`--mode broker`).
-        #[arg(
-            long = "config",
-            value_name = "PATH",
-            default_value = DEFAULT_BROKER_CONFIG_PATH
-        )]
-        config: PathBuf,
-
-        /// Target path for the managed sudoers drop-in (`--mode broker`).
-        #[arg(
-            long = "sudoers",
-            value_name = "PATH",
-            default_value = DEFAULT_BROKER_SUDOERS_PATH
-        )]
-        sudoers: PathBuf,
-
-        /// Skip writing `/etc/sudoers.d/90-seal-broker` (`--mode broker`).
-        #[arg(long = "no-sudoers")]
-        no_sudoers: bool,
-
-        /// Overwrite an existing config without prompting.
-        #[arg(long)]
-        force: bool,
-
-        /// Validate inputs and render files without touching the filesystem (`--mode broker`).
-        #[arg(long = "dry-run")]
-        dry_run: bool,
-    },
+    /// Initialize user preferences, bootstrap host `seal broker` (`--mode broker`), or scaffold a repository (`--mode repo`).
+    Init(Box<InitArgs>),
 
     /// Root-gated secret broker for command-allowlisted SOPS decryption and privilege separation.
     Broker {
@@ -268,6 +323,22 @@ pub enum Commands {
 
     /// Verify SOPS bundle structure, encryption, MAC, recipients, and parity without decrypting.
     Verify {
+        /// Enforce 100% encrypted nested leaves, strict `sops.mac`, and stray-file/symlink scanning under `--secrets-dir`.
+        #[arg(long)]
+        strict: bool,
+
+        /// Repository-relative directory scanned for stray non-SOPS files and symlinks when `--strict` is set.
+        #[arg(
+            long = "secrets-dir",
+            value_name = "PATH",
+            default_value = DEFAULT_SECRETS_DIR
+        )]
+        secrets_dir: PathBuf,
+
+        /// Public `age` recipient required on every `.sops.yaml` creation rule and verified bundle (repeatable).
+        #[arg(long = "require-recipient", value_name = "PUBKEY")]
+        require_recipients: Vec<String>,
+
         /// Optional explicit bundle paths (verifies all bundles and `.seal.toml` parity when omitted).
         paths: Vec<PathBuf>,
     },

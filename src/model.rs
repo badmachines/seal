@@ -8,7 +8,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::age_keys::contains_secret_marker;
+use crate::age_keys::{contains_secret_marker, validate_age_recipient};
 use crate::error::SealError;
 
 /// Environment variable prefixes reserved for secret-management tooling.
@@ -171,6 +171,47 @@ impl FromStr for ProfileName {
 }
 
 impl fmt::Display for ProfileName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A cryptographically validated public `age` recipient (`age1...`,
+/// `age1pq1...`, `age1tag1...`, `age1tagpq1...`, or plugin `age1<plugin>1...`).
+///
+/// Rejects private keys (`AGE-SECRET-KEY-1...`), plugin identities, uppercase
+/// strings, and malformed Bech32 tokens without echoing secret material.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct AgeRecipient(String);
+
+impl AgeRecipient {
+    /// Parses and cryptographically validates a public `age` recipient.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::InvalidAgeRecipient`] when invalid or secret material
+    /// is provided.
+    pub fn parse(raw: &str) -> Result<Self, SealError> {
+        validate_age_recipient(raw)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the validated public `age` recipient string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for AgeRecipient {
+    type Err = SealError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for AgeRecipient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
@@ -576,6 +617,29 @@ pub struct BundleCheck {
     pub recipient_count: usize,
     /// List of failures found (empty when `ok == true`).
     pub errors: Vec<String>,
+    /// Sorted unencrypted leaf key paths discovered in this bundle (never values).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unencrypted_leaves: Vec<String>,
+}
+
+/// A stray file or disallowed symlink found under `--secrets-dir` in `--strict` mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StrayFileFinding {
+    /// Repository-relative forward-slash path of the offending entry.
+    pub path: String,
+    /// Sanitized reason the entry was rejected.
+    pub reason: String,
+}
+
+/// A `.sops.yaml` creation rule or verified bundle missing required `age` recipient(s).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingRecipientFinding {
+    /// Scope of the failure (`"creation_rule"` or `"bundle"`).
+    pub scope: String,
+    /// Rule `path_regex` (for `"creation_rule"`) or repo-relative bundle path (for `"bundle"`).
+    pub target: String,
+    /// Sorted required `age` recipients absent from `target`.
+    pub missing: Vec<String>,
 }
 
 /// Key-parity verification result for one `parity` group declared in `.seal.toml`.
@@ -592,8 +656,10 @@ pub struct ParityCheck {
 /// Aggregated report for `seal verify`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyReport {
-    /// Overall pass/fail status (bundles and parity groups).
+    /// Overall pass/fail status (bundles, parity groups, strict checks, and required recipients).
     pub ok: bool,
+    /// Whether `--strict` verification mode was enabled.
+    pub strict: bool,
     /// Total bundles inspected.
     pub checked: usize,
     /// Bundles with one or more failures.
@@ -603,6 +669,13 @@ pub struct VerifyReport {
     /// Parity group check results from `.seal.toml` when running repo-wide verify.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parity: Vec<ParityCheck>,
+    /// `.sops.yaml` structural errors discovered during strict verification.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub config_errors: Vec<String>,
+    /// Stray non-bundle files or symlinks discovered under `--secrets-dir` in `--strict` mode.
+    pub stray_files: Vec<StrayFileFinding>,
+    /// `.sops.yaml` creation rules or bundles missing one or more `--require-recipient` keys.
+    pub missing_required_recipients: Vec<MissingRecipientFinding>,
 }
 
 /// Availability status of an external CLI tool checked by `seal check`.

@@ -12,6 +12,7 @@ pub mod onepassword;
 pub mod ops;
 pub mod policy;
 pub(crate) mod process;
+pub mod repo_init;
 pub mod sops;
 pub mod update;
 

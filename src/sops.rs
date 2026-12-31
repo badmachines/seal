@@ -9,6 +9,7 @@ use std::process::Command;
 use serde_json::Value as JsonValue;
 use zeroize::Zeroizing;
 
+use crate::age_keys::validate_age_recipient;
 use crate::config::ResolvedAgeKey;
 use crate::error::SealError;
 use crate::model::{BundleFormat, DeserializedSecret, SecretName, SecretValue};
@@ -55,12 +56,130 @@ enum RecipientEnv {
 pub struct BundleMetadata {
     /// Sorted list of top-level secret key names (excluding `sops`).
     pub keys: Vec<String>,
-    /// Keys whose values are not SOPS-encrypted (`ENC[...]`).
+    /// Sorted leaf key paths (e.g. `API_KEY`, `db.password`, `items[0]`) whose
+    /// values are not SOPS-encrypted (`ENC[...]`).
     pub unencrypted_keys: Vec<String>,
+    /// Sorted leaf key paths failing strict SOPS AES-256-GCM envelope validation.
+    pub strict_unencrypted_leaves: Vec<String>,
+    /// Total count of leaf values matching the strict SOPS AES-256-GCM envelope.
+    pub strict_encrypted_leaf_count: usize,
     /// Whether `sops.mac` is present and starts with `ENC[`.
     pub has_valid_mac: bool,
+    /// Whether `sops.mac` matches the strict SOPS AES-256-GCM envelope format.
+    pub has_strict_mac: bool,
     /// Sorted unique list of `sops.age[*].recipient` strings.
     pub age_recipients: Vec<String>,
+    /// Structural or validation errors found in `sops.age` metadata entries.
+    pub age_metadata_errors: Vec<String>,
+}
+
+/// Returns `true` iff `raw` matches the strict SOPS AES-256-GCM ciphertext
+/// envelope `ENC[AES256_GCM,data:...,iv:...,tag:...,type:(str|int|float|bool|bytes)]`.
+///
+/// Empty `data:` is permitted to allow encrypted empty strings.
+#[must_use]
+pub fn is_strict_sops_enc_value(raw: &str) -> bool {
+    let Some(inner) = raw
+        .strip_prefix("ENC[AES256_GCM,")
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+
+    let mut parts = inner.split(',');
+    let (Some(data_part), Some(iv_part), Some(tag_part), Some(type_part), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+
+    let Some(data) = data_part.strip_prefix("data:") else {
+        return false;
+    };
+    let Some(iv) = iv_part.strip_prefix("iv:") else {
+        return false;
+    };
+    let Some(tag) = tag_part.strip_prefix("tag:") else {
+        return false;
+    };
+    let Some(kind) = type_part.strip_prefix("type:") else {
+        return false;
+    };
+
+    is_base64_chars(data)
+        && !iv.is_empty()
+        && is_base64_chars(iv)
+        && !tag.is_empty()
+        && is_base64_chars(tag)
+        && matches!(kind, "str" | "int" | "float" | "bool" | "bytes")
+}
+
+fn is_base64_chars(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn walk_encrypted_leaves(
+    value: &JsonValue,
+    key_path: &str,
+    unencrypted_keys: &mut Vec<String>,
+    strict_unencrypted_leaves: &mut Vec<String>,
+    strict_encrypted_leaf_count: &mut usize,
+) {
+    match value {
+        JsonValue::Object(map) => {
+            if map.is_empty() {
+                unencrypted_keys.push(key_path.to_owned());
+                strict_unencrypted_leaves.push(key_path.to_owned());
+                return;
+            }
+            for (child_key, child_val) in map {
+                let child_path = format!("{key_path}.{child_key}");
+                walk_encrypted_leaves(
+                    child_val,
+                    &child_path,
+                    unencrypted_keys,
+                    strict_unencrypted_leaves,
+                    strict_encrypted_leaf_count,
+                );
+            }
+        }
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                unencrypted_keys.push(key_path.to_owned());
+                strict_unencrypted_leaves.push(key_path.to_owned());
+                return;
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let child_path = format!("{key_path}[{idx}]");
+                walk_encrypted_leaves(
+                    item,
+                    &child_path,
+                    unencrypted_keys,
+                    strict_unencrypted_leaves,
+                    strict_encrypted_leaf_count,
+                );
+            }
+        }
+        JsonValue::String(text) => {
+            if !text.starts_with(SOPS_ENC_PREFIX) {
+                unencrypted_keys.push(key_path.to_owned());
+            }
+            if is_strict_sops_enc_value(text) {
+                *strict_encrypted_leaf_count += 1;
+            } else {
+                strict_unencrypted_leaves.push(key_path.to_owned());
+            }
+        }
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => {
+            unencrypted_keys.push(key_path.to_owned());
+            strict_unencrypted_leaves.push(key_path.to_owned());
+        }
+    }
 }
 
 /// Inspects a SOPS JSON or YAML bundle without decrypting it.
@@ -118,46 +237,82 @@ pub fn inspect_bundle_metadata(path: &Path) -> Result<BundleMetadata, SealError>
 
     let mut keys = Vec::new();
     let mut unencrypted_keys = Vec::new();
+    let mut strict_unencrypted_leaves = Vec::new();
+    let mut strict_encrypted_leaf_count = 0_usize;
 
     for (key, value) in map {
         if key == "sops" {
             continue;
         }
         keys.push(key.clone());
-        let is_enc = value
-            .as_str()
-            .is_some_and(|text| text.starts_with(SOPS_ENC_PREFIX));
-        if !is_enc {
-            unencrypted_keys.push(key.clone());
-        }
+        walk_encrypted_leaves(
+            value,
+            key,
+            &mut unencrypted_keys,
+            &mut strict_unencrypted_leaves,
+            &mut strict_encrypted_leaf_count,
+        );
     }
     keys.sort();
     unencrypted_keys.sort();
+    strict_unencrypted_leaves.sort();
 
     let sops_meta = map.get("sops").and_then(JsonValue::as_object);
-    let has_valid_mac = sops_meta
+    let mac_str = sops_meta
         .and_then(|sops| sops.get("mac"))
-        .and_then(JsonValue::as_str)
-        .is_some_and(|mac| mac.starts_with(SOPS_ENC_PREFIX));
+        .and_then(JsonValue::as_str);
+    let has_valid_mac = mac_str.is_some_and(|mac| mac.starts_with(SOPS_ENC_PREFIX));
+    let has_strict_mac = mac_str.is_some_and(is_strict_sops_enc_value);
 
-    let mut recipients = BTreeSet::new();
-    if let Some(age_entries) = sops_meta
-        .and_then(|sops| sops.get("age"))
-        .and_then(JsonValue::as_array)
-    {
-        for entry in age_entries {
-            if let Some(recipient) = entry.get("recipient").and_then(JsonValue::as_str) {
-                recipients.insert(recipient.to_owned());
-            }
-        }
-    }
+    let (recipients, age_metadata_errors) = extract_sops_age_metadata(sops_meta);
 
     Ok(BundleMetadata {
         keys,
         unencrypted_keys,
+        strict_unencrypted_leaves,
+        strict_encrypted_leaf_count,
         has_valid_mac,
+        has_strict_mac,
         age_recipients: recipients.into_iter().collect(),
+        age_metadata_errors,
     })
+}
+
+fn extract_sops_age_metadata(
+    sops_meta: Option<&serde_json::Map<String, JsonValue>>,
+) -> (BTreeSet<String>, Vec<String>) {
+    let mut recipients = BTreeSet::new();
+    let mut errors = Vec::new();
+    let mut saw_duplicate = false;
+
+    let Some(age_val) = sops_meta.and_then(|sops| sops.get("age")) else {
+        return (recipients, errors);
+    };
+
+    let Some(age_entries) = age_val.as_array() else {
+        errors.push("sops.age must be a list".to_owned());
+        return (recipients, errors);
+    };
+
+    for (idx, entry) in age_entries.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            errors.push(format!("sops.age[{idx}] must be a mapping/object"));
+            continue;
+        };
+        let Some(recipient) = obj.get("recipient").and_then(JsonValue::as_str) else {
+            errors.push(format!("sops.age[{idx}] is missing a string recipient"));
+            continue;
+        };
+        if let Err(err) = validate_age_recipient(recipient) {
+            errors.push(format!("sops.age[{idx}]: {err}"));
+        }
+        if !recipients.insert(recipient.to_owned()) && !saw_duplicate {
+            saw_duplicate = true;
+            errors.push("duplicate age recipients in sops.age metadata".to_owned());
+        }
+    }
+
+    (recipients, errors)
 }
 
 /// Trait abstracting `sops` subprocess invocations for testability.
