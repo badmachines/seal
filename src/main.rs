@@ -15,7 +15,7 @@ use clap::{CommandFactory, FromArgMatches};
 use clap_complete::generate;
 use zeroize::Zeroizing;
 
-use cli::{BrokerAction, Cli, Commands, InitModeArg};
+use cli::{BrokerAction, BrokerInitCliArgs, Cli, Commands, InitArgs, InitModeArg, RepoInitCliArgs};
 use seal::broker::privilege::current_process_is_root;
 use seal::broker::{
     BrokerInitOptions, BrokerInitOutcome, DEFAULT_BROKER_CONFIG_PATH, DEFAULT_BROKER_SEAL_BIN,
@@ -32,34 +32,52 @@ use seal::exec::{
     should_delegate_to_seal_broker, should_delegate_write_to_seal_broker,
 };
 use seal::model::{
-    BundleFormat, InitOutcome, OpItemSegment, OpReference, SecretName, SecretValue, UnsetMode,
-    UpdateStatus, UserConfigMode, VersionTag, WriteOutcome,
+    AgeRecipient, BundleFormat, InitOutcome, OpItemSegment, OpReference, SecretName, SecretValue,
+    UnsetMode, UpdateStatus, UserConfigMode, VersionTag, WriteOutcome,
 };
 use seal::onepassword::{OpRunner, ProcessOp};
 use seal::ops::{
-    DoctorEnv, ExplicitAgeKeyFlag, InitOptions, deliver_from_reader, diff_keys, doctor,
-    import_from_op, init_user_config, inspect_keys, keygen_to_op, list_bundles, list_profiles,
-    prepare_set_target, rekey_bundles, set_secret_prepared, unset_secret, verify_bundles,
+    DoctorEnv, ExplicitAgeKeyFlag, InitOptions, VerifyOptions, deliver_from_reader, diff_keys,
+    doctor, import_from_op, init_user_config, inspect_keys, keygen_to_op, list_bundles,
+    list_profiles, prepare_set_target, rekey_bundles, set_secret_prepared, unset_secret,
+    verify_bundles_with_options,
 };
 use seal::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH, resolve_bundle_input};
+use seal::repo_init::{
+    DEFAULT_REPO_ENVS, DEFAULT_VAULT_OPS, DEFAULT_VAULT_TIER0, EnvSlug, RepoInitOptions,
+    RepoInitOutcome, default_seal_version, init_repo, parse_envs_csv, validate_repo_vault,
+};
 use seal::sops::{ProcessSops, SopsRunner};
 use seal::update::{CurlFetcher, UpdateOptions, update_binary};
 
+fn broker_init_flags_set(flags: &BrokerInitCliArgs) -> bool {
+    flags.user.is_some()
+        || flags.host_key_file.is_some()
+        || flags.op_token_file.is_some()
+        || !flags.repo_roots.is_empty()
+        || flags.no_sudoers
+        || flags.seal_bin != Path::new(DEFAULT_BROKER_SEAL_BIN)
+        || flags.config != Path::new(DEFAULT_BROKER_CONFIG_PATH)
+        || flags.sudoers != Path::new(DEFAULT_BROKER_SUDOERS_PATH)
+}
+
+fn repo_init_flags_set(flags: &RepoInitCliArgs) -> bool {
+    flags.envs.is_some()
+        || flags.recovery_key.is_some()
+        || flags.tier0_se_key.is_some()
+        || flags.ops_key.is_some()
+        || flags.vault_tier0.is_some()
+        || flags.vault_ops.is_some()
+        || flags.seal_version.is_some()
+        || flags.no_ci
+}
+
 #[derive(Clone, Copy)]
-struct InitCmdArgs<'a> {
-    mode: Option<InitModeArg>,
-    op_ref: Option<&'a OpReference>,
-    key_file: Option<&'a Path>,
-    user: Option<&'a str>,
-    seal_bin: &'a Path,
-    host_key_file: Option<&'a Path>,
-    op_token_file: Option<&'a Path>,
-    repo_roots: &'a [PathBuf],
-    config: &'a Path,
-    sudoers: &'a Path,
-    no_sudoers: bool,
-    force: bool,
-    dry_run: bool,
+struct VerifyCmdArgs<'a> {
+    strict: bool,
+    secrets_dir: &'a Path,
+    require_recipients: &'a [String],
+    paths: &'a [PathBuf],
 }
 
 #[derive(Clone, Copy)]
@@ -172,7 +190,7 @@ fn dispatch(
     let op = ProcessOp::new(cli.op_bin.clone());
 
     match command {
-        Commands::Init { .. } => dispatch_init(cli, command, &sops, &op, out, err_out),
+        Commands::Init(args) => cmd_init(cli, &sops, &op, args, out, err_out),
         Commands::Broker { config, action } => cmd_broker(cli, config, action, out),
         Commands::List { bundles } => cmd_list(cli, *bundles, out),
         Commands::Keys { target } => cmd_keys(cli, target, out),
@@ -219,7 +237,20 @@ fn dispatch(
         }
         Commands::Deliver => cmd_deliver(cli, &sops, &op, out),
         Commands::Rekey { paths } => cmd_rekey(cli, &sops, &op, paths, out, err_out),
-        Commands::Verify { paths } => cmd_verify(cli, paths, out),
+        Commands::Verify {
+            strict,
+            secrets_dir,
+            require_recipients,
+            paths,
+        } => {
+            let args = VerifyCmdArgs {
+                strict: *strict,
+                secrets_dir,
+                require_recipients,
+                paths,
+            };
+            cmd_verify(cli, args, out)
+        }
         Commands::Keygen { op_vault, op_title } => cmd_keygen(cli, &op, op_vault, op_title, out),
         Commands::Check => cmd_check(cli, &sops, &op, out),
         Commands::Run {
@@ -243,53 +274,6 @@ fn dispatch(
             Ok(ExitCode::SUCCESS)
         }
     }
-}
-
-fn dispatch_init(
-    cli: &Cli,
-    command: &Commands,
-    sops: &ProcessSops,
-    op: &dyn OpRunner,
-    out: &mut impl Write,
-    err_out: &mut impl Write,
-) -> Result<ExitCode, SealError> {
-    let Commands::Init {
-        mode,
-        op_ref,
-        key_file,
-        user,
-        seal_bin,
-        host_key_file,
-        op_token_file,
-        repo_roots,
-        config,
-        sudoers,
-        no_sudoers,
-        force,
-        dry_run,
-    } = command
-    else {
-        return Err(SealError::Config {
-            context: "dispatching init".to_owned(),
-            reason: "expected init subcommand".to_owned(),
-        });
-    };
-    let args = InitCmdArgs {
-        mode: *mode,
-        op_ref: op_ref.as_ref(),
-        key_file: key_file.as_deref(),
-        user: user.as_deref(),
-        seal_bin,
-        host_key_file: host_key_file.as_deref(),
-        op_token_file: op_token_file.as_deref(),
-        repo_roots,
-        config,
-        sudoers,
-        no_sudoers: *no_sudoers,
-        force: *force,
-        dry_run: *dry_run,
-    };
-    cmd_init(cli, sops, op, args, out, err_out)
 }
 
 fn validate_explicit_key_flags(cli: &Cli) -> Result<(), SealError> {
@@ -422,15 +406,18 @@ fn cmd_init(
     cli: &Cli,
     sops: &ProcessSops,
     op: &dyn OpRunner,
-    args: InitCmdArgs<'_>,
+    args: &InitArgs,
     out: &mut impl Write,
     err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
     if args.mode == Some(InitModeArg::Broker) {
         return cmd_init_broker(cli, args, out);
     }
+    if args.mode == Some(InitModeArg::Repo) {
+        return cmd_init_repo(cli, args, out);
+    }
 
-    reject_broker_only_init_flags(args)?;
+    reject_non_user_init_flags(args)?;
 
     let config_path = require_user_config_path(cli.user_config.as_deref())?;
 
@@ -439,7 +426,11 @@ fn cmd_init(
             context: "validating `seal init` flags".to_owned(),
             reason: "invalid user config mode".to_owned(),
         })?;
-        let config = build_noninteractive_user_config(user_mode, args.op_ref, args.key_file)?;
+        let config = build_noninteractive_user_config(
+            user_mode,
+            args.op_ref.as_ref(),
+            args.key_file.as_deref(),
+        )?;
         let options = InitOptions {
             force: args.force,
             op_available: user_mode == UserConfigMode::Op && op.version().is_ok(),
@@ -450,7 +441,7 @@ fn cmd_init(
         if args.op_ref.is_some() || args.key_file.is_some() {
             return Err(SealError::Config {
                 context: "validating `seal init` flags".to_owned(),
-                reason: "--mode <op|file|ambient|broker> is required when passing --op-ref or --key-file"
+                reason: "--mode <op|file|ambient|broker|repo> is required when passing --op-ref or --key-file"
                     .to_owned(),
             });
         }
@@ -458,7 +449,7 @@ fn cmd_init(
             return Err(SealError::Config {
                 context: "running `seal init`".to_owned(),
                 reason:
-                    "--mode <op|file|ambient|broker> is required in non-interactive or --json mode"
+                    "--mode <op|file|ambient|broker|repo> is required in non-interactive or --json mode"
                         .to_owned(),
             });
         }
@@ -476,21 +467,23 @@ fn cmd_init(
     Ok(ExitCode::SUCCESS)
 }
 
-fn reject_broker_only_init_flags(args: InitCmdArgs<'_>) -> Result<(), SealError> {
-    let used_broker_flag = args.user.is_some()
-        || args.host_key_file.is_some()
-        || args.op_token_file.is_some()
-        || !args.repo_roots.is_empty()
-        || args.no_sudoers
-        || args.dry_run
-        || args.seal_bin != Path::new(DEFAULT_BROKER_SEAL_BIN)
-        || args.config != Path::new(DEFAULT_BROKER_CONFIG_PATH)
-        || args.sudoers != Path::new(DEFAULT_BROKER_SUDOERS_PATH);
-
-    if used_broker_flag {
+fn reject_non_user_init_flags(args: &InitArgs) -> Result<(), SealError> {
+    if broker_init_flags_set(&args.broker) {
         return Err(SealError::Config {
             context: "validating `seal init` flags".to_owned(),
-            reason: "--user, --seal-bin, --host-key-file, --op-token-file, --repo-root, --config, --sudoers, --no-sudoers, and --dry-run are only valid with --mode broker".to_owned(),
+            reason: "--user, --seal-bin, --host-key-file, --op-token-file, --repo-root, --config, --sudoers, and --no-sudoers are only valid with --mode broker".to_owned(),
+        });
+    }
+    if repo_init_flags_set(&args.repo) {
+        return Err(SealError::Config {
+            context: "validating `seal init` flags".to_owned(),
+            reason: "--envs, --recovery-key, --tier0-se-key, --ops-key, --vault-tier0, --vault-ops, --seal-version, and --no-ci are only valid with --mode repo".to_owned(),
+        });
+    }
+    if args.dry_run {
+        return Err(SealError::Config {
+            context: "validating `seal init` flags".to_owned(),
+            reason: "--dry-run is only valid with --mode broker or --mode repo".to_owned(),
         });
     }
     Ok(())
@@ -498,7 +491,7 @@ fn reject_broker_only_init_flags(args: InitCmdArgs<'_>) -> Result<(), SealError>
 
 fn cmd_init_broker(
     cli: &Cli,
-    args: InitCmdArgs<'_>,
+    args: &InitArgs,
     out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
     if args.key_file.is_some() {
@@ -508,7 +501,13 @@ fn cmd_init_broker(
                 .to_owned(),
         });
     }
-    let Some(target_user) = args.user else {
+    if repo_init_flags_set(&args.repo) {
+        return Err(SealError::Config {
+            context: "validating `seal init --mode broker` flags".to_owned(),
+            reason: "--envs, --recovery-key, --tier0-se-key, --ops-key, --vault-tier0, --vault-ops, --seal-version, and --no-ci are only valid with --mode repo".to_owned(),
+        });
+    }
+    let Some(target_user) = args.broker.user.as_deref() else {
         return Err(SealError::Config {
             context: "validating `seal init --mode broker` flags".to_owned(),
             reason: "--user <USER> is required with --mode broker".to_owned(),
@@ -522,7 +521,7 @@ fn cmd_init_broker(
     );
     let op_bin = if cli.op_bin.is_absolute() {
         Some(cli.op_bin.clone())
-    } else if args.op_token_file.is_some() || args.op_ref.is_some() {
+    } else if args.broker.op_token_file.is_some() || args.op_ref.is_some() {
         Some(resolve_broker_tool_path(
             &cli.op_bin,
             "op",
@@ -534,16 +533,16 @@ fn cmd_init_broker(
 
     let options = BrokerInitOptions {
         target_user: target_user.to_owned(),
-        seal_bin: args.seal_bin.to_path_buf(),
+        seal_bin: args.broker.seal_bin.clone(),
         sops_bin,
         op_bin,
-        host_key_file: args.host_key_file.map(Path::to_path_buf),
-        op_token_file: args.op_token_file.map(Path::to_path_buf),
-        op_ref: args.op_ref.cloned(),
-        repo_roots: args.repo_roots.to_vec(),
-        config_path: args.config.to_path_buf(),
-        sudoers_path: args.sudoers.to_path_buf(),
-        no_sudoers: args.no_sudoers,
+        host_key_file: args.broker.host_key_file.clone(),
+        op_token_file: args.broker.op_token_file.clone(),
+        op_ref: args.op_ref.clone(),
+        repo_roots: args.broker.repo_roots.clone(),
+        config_path: args.broker.config.clone(),
+        sudoers_path: args.broker.sudoers.clone(),
+        no_sudoers: args.broker.no_sudoers,
         force: args.force,
         dry_run: args.dry_run,
     };
@@ -555,6 +554,115 @@ fn cmd_init_broker(
         write_broker_init_summary(out, &outcome)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_init_repo(cli: &Cli, args: &InitArgs, out: &mut impl Write) -> Result<ExitCode, SealError> {
+    if args.op_ref.is_some() || args.key_file.is_some() || broker_init_flags_set(&args.broker) {
+        return Err(SealError::Config {
+            context: "validating `seal init --mode repo` flags".to_owned(),
+            reason: "--op-ref, --key-file, and broker-only flags cannot be used with --mode repo"
+                .to_owned(),
+        });
+    }
+
+    let envs = match args.repo.envs.as_deref() {
+        Some(raw) => parse_envs_csv(raw)?,
+        None => DEFAULT_REPO_ENVS
+            .iter()
+            .map(|slug| EnvSlug::parse(slug))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    let recovery_key = args
+        .repo
+        .recovery_key
+        .as_deref()
+        .map(AgeRecipient::parse)
+        .transpose()?;
+    let tier0_se_key = args
+        .repo
+        .tier0_se_key
+        .as_deref()
+        .map(AgeRecipient::parse)
+        .transpose()?;
+    let ops_key = args
+        .repo
+        .ops_key
+        .as_deref()
+        .map(AgeRecipient::parse)
+        .transpose()?;
+    let vault_tier0 = validate_repo_vault(
+        args.repo
+            .vault_tier0
+            .as_deref()
+            .unwrap_or(DEFAULT_VAULT_TIER0),
+    )?;
+    let vault_ops =
+        validate_repo_vault(args.repo.vault_ops.as_deref().unwrap_or(DEFAULT_VAULT_OPS))?;
+    let seal_version = args
+        .repo
+        .seal_version
+        .clone()
+        .unwrap_or_else(default_seal_version);
+
+    let options = RepoInitOptions {
+        repo_root: cli.repo.clone(),
+        envs,
+        recovery_key,
+        tier0_se_key,
+        ops_key,
+        vault_tier0,
+        vault_ops,
+        seal_version,
+        no_ci: args.repo.no_ci,
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+
+    let outcome = init_repo(&options)?;
+    if cli.json {
+        write_json(out, &outcome)?;
+    } else {
+        write_repo_init_summary(out, &outcome)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_repo_init_summary(
+    out: &mut impl Write,
+    outcome: &RepoInitOutcome,
+) -> Result<(), SealError> {
+    let verb = if outcome.dry_run {
+        "dry-run"
+    } else {
+        "initialized"
+    };
+    write_line(
+        out,
+        &format!(
+            "{verb}\t{}\t(mode=repo, envs={}, seal={})",
+            outcome.repo_root.display(),
+            outcome.envs.join(","),
+            outcome.seal_version
+        ),
+    )?;
+    for file in &outcome.files {
+        let action = if outcome.dry_run { "plan" } else { "write" };
+        write_line(out, &format!("  {action}\t{}", file.path))?;
+    }
+    if outcome.dry_run {
+        for file in &outcome.files {
+            if let Some(ref content) = file.content
+                && !content.is_empty()
+            {
+                write_line(out, &format!("--- {} ---", file.path))?;
+                write_line(out, content.trim_end())?;
+            }
+        }
+    }
+    for step in &outcome.next_steps {
+        write_line(out, &format!("next\t{step}"))?;
+    }
+    Ok(())
 }
 
 fn resolve_broker_tool_path(configured: &Path, default_name: &str, candidates: &[&str]) -> PathBuf {
@@ -1334,65 +1442,121 @@ fn cmd_keygen(
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_verify(cli: &Cli, paths: &[PathBuf], out: &mut impl Write) -> Result<ExitCode, SealError> {
-    let report = verify_bundles(&cli.repo, paths)?;
+fn cmd_verify(
+    cli: &Cli,
+    args: VerifyCmdArgs<'_>,
+    out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let require_recipients = args
+        .require_recipients
+        .iter()
+        .map(|raw| AgeRecipient::parse(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    let options = VerifyOptions {
+        strict: args.strict,
+        secrets_dir: args.secrets_dir.to_path_buf(),
+        require_recipients,
+    };
+    let report = verify_bundles_with_options(&cli.repo, args.paths, &options)?;
     if cli.json {
         write_json(out, &report)?;
     } else {
-        for check in &report.bundles {
-            if check.ok {
-                write_line(
-                    out,
-                    &format!(
-                        "ok\t{}\t({} keys, {} recipients)",
-                        check.path, check.key_count, check.recipient_count
-                    ),
-                )?;
-            } else {
-                write_line(out, &format!("FAIL\t{}", check.path))?;
-                for err in &check.errors {
-                    write_line(out, &format!("  - {err}"))?;
-                }
-            }
-        }
-        for parity in &report.parity {
-            let label = parity.bundles.join(", ");
-            if parity.ok {
-                write_line(out, &format!("ok\tparity [{label}]"))?;
-            } else {
-                write_line(out, &format!("FAIL\tparity [{label}]"))?;
-                for err in &parity.errors {
-                    write_line(out, &format!("  - {err}"))?;
-                }
-            }
-        }
-        let parity_failed = report.parity.iter().filter(|p| !p.ok).count();
-        if report.parity.is_empty() {
-            write_line(
-                out,
-                &format!(
-                    "verified {} bundle(s), {} failed",
-                    report.checked, report.failed
-                ),
-            )?;
-        } else {
-            write_line(
-                out,
-                &format!(
-                    "verified {} bundle(s) ({} failed), {} parity group(s) ({} failed)",
-                    report.checked,
-                    report.failed,
-                    report.parity.len(),
-                    parity_failed
-                ),
-            )?;
-        }
+        write_verify_summary(out, &report)?;
     }
     Ok(if report.ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+fn write_verify_summary(
+    out: &mut impl Write,
+    report: &seal::model::VerifyReport,
+) -> Result<(), SealError> {
+    for check in &report.bundles {
+        if check.ok {
+            write_line(
+                out,
+                &format!(
+                    "ok\t{}\t({} keys, {} recipients)",
+                    check.path, check.key_count, check.recipient_count
+                ),
+            )?;
+        } else {
+            write_line(out, &format!("FAIL\t{}", check.path))?;
+            for err in &check.errors {
+                write_line(out, &format!("  - {err}"))?;
+            }
+        }
+    }
+    for parity in &report.parity {
+        let label = parity.bundles.join(", ");
+        if parity.ok {
+            write_line(out, &format!("ok\tparity [{label}]"))?;
+        } else {
+            write_line(out, &format!("FAIL\tparity [{label}]"))?;
+            for err in &parity.errors {
+                write_line(out, &format!("  - {err}"))?;
+            }
+        }
+    }
+    if !report.config_errors.is_empty() {
+        write_line(out, "FAIL\t.sops.yaml")?;
+        for err in &report.config_errors {
+            write_line(out, &format!("  - {err}"))?;
+        }
+    }
+    for stray in &report.stray_files {
+        write_line(
+            out,
+            &format!("FAIL\tstray\t{}\t({})", stray.path, stray.reason),
+        )?;
+    }
+    for missing in &report.missing_required_recipients {
+        write_line(
+            out,
+            &format!(
+                "FAIL\trequired-recipient\t{} {}\t(missing: [{}])",
+                missing.scope,
+                missing.target,
+                missing.missing.join(", ")
+            ),
+        )?;
+    }
+
+    let parity_failed = report.parity.iter().filter(|p| !p.ok).count();
+    let mut summary = if report.parity.is_empty() {
+        format!(
+            "verified {} bundle(s), {} failed",
+            report.checked, report.failed
+        )
+    } else {
+        format!(
+            "verified {} bundle(s) ({} failed), {} parity group(s) ({} failed)",
+            report.checked,
+            report.failed,
+            report.parity.len(),
+            parity_failed
+        )
+    };
+    if !report.stray_files.is_empty() {
+        use std::fmt::Write as _;
+        let _ = write!(summary, ", {} stray file(s)", report.stray_files.len());
+    }
+    if !report.missing_required_recipients.is_empty() {
+        use std::fmt::Write as _;
+        let _ = write!(
+            summary,
+            ", {} missing required recipient finding(s)",
+            report.missing_required_recipients.len()
+        );
+    }
+    if !report.config_errors.is_empty() {
+        use std::fmt::Write as _;
+        let _ = write!(summary, ", {} config error(s)", report.config_errors.len());
+    }
+    write_line(out, &summary)
 }
 
 fn cmd_check(

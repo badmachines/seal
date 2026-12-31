@@ -59,6 +59,28 @@ impl RepoRoot {
         &self.0
     }
 
+    /// Normalizes `input` to a repository-relative path without touching disk
+    /// for intra-repo components, rejecting paths that escape this repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::PathOutsideRepo`] if `input` escapes `self`.
+    pub(crate) fn normalize_rel_path(&self, input: &Path) -> Result<PathBuf, SealError> {
+        if input.is_absolute() {
+            self.strip_repo_prefix(input)
+        } else {
+            let candidate = normalize_lexical(&self.0.join(input));
+            candidate
+                .strip_prefix(&self.0)
+                .ok()
+                .ok_or_else(|| SealError::PathOutsideRepo {
+                    path: input.to_path_buf(),
+                    repo_root: self.0.clone(),
+                })
+                .map(Path::to_path_buf)
+        }
+    }
+
     /// Resolves `input` inside this repository root, safely handling symlinked
     /// repository ancestors (such as macOS `/var -> /private/var`) while
     /// rejecting both out-of-repo paths and symlinks inside the repository.
@@ -68,19 +90,7 @@ impl RepoRoot {
     /// Returns [`SealError::PathOutsideRepo`], [`SealError::SymlinkDisallowed`],
     /// or [`SealError::Io`].
     pub fn resolve_bundle_path(&self, input: &Path) -> Result<RepoBundlePath, SealError> {
-        let rel_path = if input.is_absolute() {
-            self.strip_repo_prefix(input)?
-        } else {
-            let candidate = normalize_lexical(&self.0.join(input));
-            candidate
-                .strip_prefix(&self.0)
-                .ok()
-                .ok_or_else(|| SealError::PathOutsideRepo {
-                    path: input.to_path_buf(),
-                    repo_root: self.0.clone(),
-                })?
-                .to_path_buf()
-        };
+        let rel_path = self.normalize_rel_path(input)?;
 
         // Walk each relative component from the canonical repo root and reject
         // any symlink (including dangling leaf symlinks) inside the repository.
@@ -172,6 +182,15 @@ impl RepoRoot {
     }
 }
 
+/// Read-only view of a single compiled `.sops.yaml` creation rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SopsRuleSummary<'a> {
+    /// Raw `path_regex` string declared in `.sops.yaml`.
+    pub path_regex: &'a str,
+    /// Sorted unique `age` public recipients configured on this rule.
+    pub age_recipients: &'a [String],
+}
+
 /// Parsed `.sops.yaml` configuration containing compiled creation rules.
 #[derive(Debug, Clone)]
 pub struct SopsConfig {
@@ -180,6 +199,7 @@ pub struct SopsConfig {
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
+    pattern: String,
     regex: Regex,
     age_recipients: Vec<String>,
 }
@@ -249,7 +269,7 @@ impl SopsConfig {
         for rule in raw.creation_rules {
             let pattern = rule.path_regex.unwrap_or_else(|| ".*".to_owned());
             let regex = Regex::new(&pattern).map_err(|err| SealError::Regex {
-                pattern,
+                pattern: pattern.clone(),
                 reason: err.to_string(),
             })?;
 
@@ -274,6 +294,7 @@ impl SopsConfig {
             }
 
             rules.push(CompiledRule {
+                pattern,
                 regex,
                 age_recipients: recipients.into_iter().collect(),
             });
@@ -286,6 +307,14 @@ impl SopsConfig {
     #[must_use]
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Iterates over all compiled creation rules in declaration order.
+    pub fn rules(&self) -> impl Iterator<Item = SopsRuleSummary<'_>> {
+        self.rules.iter().map(|rule| SopsRuleSummary {
+            path_regex: &rule.pattern,
+            age_recipients: rule.age_recipients.as_slice(),
+        })
     }
 
     /// Finds the expected sorted `age` recipients for a repository-relative

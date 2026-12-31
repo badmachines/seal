@@ -3527,9 +3527,20 @@ fn end_to_end_run_positional_bundle_and_broker_only_rejection() {
     assert!(only_stdout.contains(&format!("API_TOKEN={secret_one}")));
     assert!(!only_stdout.contains("SECOND_KEY="));
 
-    // 3. Host broker profile with `--only` is cleanly rejected.
+    // 3. Legacy host broker profile with `--only` is cleanly rejected (explicit `--policy`
+    //    keeps this test hermetic on hosts that also have `/etc/seal/broker.toml` installed).
+    let policy_str = fx.policy_path.to_str().unwrap();
     let broker_only = fx.run_seal(
-        &["run", "demo", "--only", "API_TOKEN", "--", "/usr/bin/env"],
+        &[
+            "--policy",
+            policy_str,
+            "run",
+            "demo",
+            "--only",
+            "API_TOKEN",
+            "--",
+            "/usr/bin/env",
+        ],
         None,
         true,
     );
@@ -3541,7 +3552,6 @@ fn end_to_end_run_positional_bundle_and_broker_only_rejection() {
     );
 
     // 4. Invalid broker profile name returns InvalidProfileName (both with valid policy and on non-broker hosts without policy).
-    let policy_str = fx.policy_path.to_str().unwrap();
     let bad_profile = fx.run_seal(
         &[
             "--policy",

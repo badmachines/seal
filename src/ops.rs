@@ -5,12 +5,14 @@ use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use zeroize::Zeroizing;
 
-use crate::age_keys::generate_x25519_keypair;
+use crate::age_keys::{
+    generate_x25519_keypair, redact_recipient_for_error, validate_age_recipient,
+};
 use crate::atomic_fs::{AtomicWritePermissions, write_file_atomic};
 use crate::config::{
     AgeKeyResolver, ResolvedAgeKey, SealConfig, UserConfig, default_sops_age_key_file,
@@ -18,11 +20,12 @@ use crate::config::{
 };
 use crate::error::SealError;
 use crate::model::{
-    BrokerPolicyStatus, BundleCheck, BundleDiff, BundleFormat, BundleKeys, BundleSummary,
-    DeserializedSecret, DoctorReport, InitOutcome, KeygenOutcome, OpItemSegment, OpReference,
-    ParityCheck, ProfileEntry, ProfileName, RekeyOutcome, RekeyStatus, SealConfigStatus,
-    SecretName, SecretValue, SopsConfigStatus, ToolStatus, UnsetMode, UnsetOutcome,
-    UserConfigStatus, VerifyReport, WriteOutcome, WriteStatus,
+    AgeRecipient, BrokerPolicyStatus, BundleCheck, BundleDiff, BundleFormat, BundleKeys,
+    BundleSummary, DeserializedSecret, DoctorReport, InitOutcome, KeygenOutcome,
+    MissingRecipientFinding, OpItemSegment, OpReference, ParityCheck, ProfileEntry, ProfileName,
+    RekeyOutcome, RekeyStatus, SealConfigStatus, SecretName, SecretValue, SopsConfigStatus,
+    StrayFileFinding, ToolStatus, UnsetMode, UnsetOutcome, UserConfigStatus, VerifyReport,
+    WriteOutcome, WriteStatus,
 };
 use crate::onepassword::OpRunner;
 use crate::policy::{
@@ -695,6 +698,38 @@ pub fn keygen_to_op(
     Ok(KeygenOutcome { public_key, op_ref })
 }
 
+/// Default repository-relative directory scanned for stray files and symlinks
+/// when `seal verify --strict` is enabled.
+pub const DEFAULT_SECRETS_DIR: &str = "secrets";
+
+/// Regular non-bundle filenames permitted inside `--secrets-dir` under `--strict`.
+pub const ALLOWED_NON_BUNDLE_NAMES: &[&str] = &["README.md", "AGENTS.md", ".gitkeep"];
+
+/// Options controlling [`verify_bundles_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyOptions {
+    /// Enable strict AES-256-GCM nested-leaf checks, strict `sops.mac` format,
+    /// non-empty `.sops.yaml` creation rules, and stray-file/symlink scanning
+    /// under `secrets_dir`.
+    pub strict: bool,
+    /// Repository-relative directory scanned for stray files and symlinks when
+    /// `strict` is enabled (defaults to `"secrets"`).
+    pub secrets_dir: PathBuf,
+    /// Public `age` recipients required on every `.sops.yaml` creation rule and
+    /// every verified bundle.
+    pub require_recipients: Vec<AgeRecipient>,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        Self {
+            strict: false,
+            secrets_dir: PathBuf::from(DEFAULT_SECRETS_DIR),
+            require_recipients: Vec::new(),
+        }
+    }
+}
+
 /// Verifies SOPS bundles against `.sops.yaml` creation rules, secret-name
 /// invariants, and (for repo-wide runs) `.seal.toml` parity groups without
 /// decrypting any values.
@@ -707,6 +742,21 @@ pub fn verify_bundles(
     repo_root: &Path,
     explicit_paths: &[PathBuf],
 ) -> Result<VerifyReport, SealError> {
+    verify_bundles_with_options(repo_root, explicit_paths, &VerifyOptions::default())
+}
+
+/// Verifies SOPS bundles with configurable strictness, `--secrets-dir` hygiene
+/// scanning, and mandatory `--require-recipient` enforcement.
+///
+/// # Errors
+///
+/// Returns [`SealError`] if `repo_root`, `.sops.yaml`, or `.seal.toml` cannot
+/// be loaded, `--secrets-dir` escapes `repo_root`, or filesystem traversal fails.
+pub fn verify_bundles_with_options(
+    repo_root: &Path,
+    explicit_paths: &[PathBuf],
+    options: &VerifyOptions,
+) -> Result<VerifyReport, SealError> {
     let repo = RepoRoot::open(repo_root)?;
     let config = SopsConfig::load(repo.as_path())?;
     let seal_config = if explicit_paths.is_empty() {
@@ -715,69 +765,58 @@ pub fn verify_bundles(
         None
     };
 
-    let targets = resolve_repo_targets(&repo, explicit_paths)?;
+    let required_set: BTreeSet<&str> = options
+        .require_recipients
+        .iter()
+        .map(AgeRecipient::as_str)
+        .collect();
+
+    let mut config_errors = Vec::new();
+    let mut missing_required_recipients = Vec::new();
+    verify_sops_config_rules(
+        &config,
+        options.strict,
+        &required_set,
+        &mut config_errors,
+        &mut missing_required_recipients,
+    );
+
+    let (stray_files, strict_discovered_bundles) = if options.strict {
+        let scan = scan_secrets_dir(&repo, &options.secrets_dir)?;
+        (scan.stray_files, scan.bundles)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    let mut targets = resolve_repo_targets(&repo, explicit_paths)?;
+    if explicit_paths.is_empty() && !strict_discovered_bundles.is_empty() {
+        let mut by_rel: BTreeMap<String, RepoBundlePath> = targets
+            .into_iter()
+            .map(|item| (item.rel.clone(), item))
+            .collect();
+        for item in strict_discovered_bundles {
+            by_rel.entry(item.rel.clone()).or_insert(item);
+        }
+        targets = by_rel.into_values().collect();
+    }
 
     let mut checks = Vec::with_capacity(targets.len());
     let mut inspected_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut failed = 0_usize;
 
     for target in targets {
-        let mut errors = Vec::new();
-
-        let (key_count, recipient_count) = match inspect_bundle_metadata(&target.abs) {
-            Ok(meta) => {
-                if meta.keys.is_empty() {
-                    errors.push("bundle contains zero secret keys".to_owned());
-                }
-                for key in &meta.keys {
-                    if let Err(err) = SecretName::parse(key) {
-                        errors.push(err.to_string());
-                    }
-                }
-                for key in &meta.unencrypted_keys {
-                    errors.push(format!("key {key:?} is not SOPS-encrypted"));
-                }
-                if !meta.has_valid_mac {
-                    errors.push("missing or unencrypted sops.mac".to_owned());
-                }
-                match config.expected_recipients(&target.rel) {
-                    Some([]) => {
-                        errors.push(
-                            "matching creation_rule in .sops.yaml declares zero age recipients"
-                                .to_owned(),
-                        );
-                    }
-                    Some(expected) => {
-                        if meta.age_recipients != expected {
-                            errors.push(format_recipient_drift(expected, &meta.age_recipients));
-                        }
-                    }
-                    None => {
-                        errors.push("matched no creation_rule in .sops.yaml".to_owned());
-                    }
-                }
-                let count = meta.keys.len();
-                let rc = meta.age_recipients.len();
-                inspected_keys.insert(target.rel.clone(), meta.keys.into_iter().collect());
-                (count, rc)
-            }
-            Err(err) => {
-                errors.push(err.to_string());
-                (0, 0)
-            }
-        };
-
-        let ok = errors.is_empty();
-        if !ok {
+        let check = verify_single_bundle(
+            &target,
+            &config,
+            options.strict,
+            &required_set,
+            &mut inspected_keys,
+            &mut missing_required_recipients,
+        );
+        if !check.ok {
             failed += 1;
         }
-        checks.push(BundleCheck {
-            path: target.rel,
-            ok,
-            key_count,
-            recipient_count,
-            errors,
-        });
+        checks.push(check);
     }
 
     let parity = match seal_config {
@@ -786,13 +825,311 @@ pub fn verify_bundles(
     };
     let parity_failed = parity.iter().filter(|p| !p.ok).count();
 
+    let ok = failed == 0
+        && parity_failed == 0
+        && config_errors.is_empty()
+        && stray_files.is_empty()
+        && missing_required_recipients.is_empty();
+
     Ok(VerifyReport {
-        ok: failed == 0 && parity_failed == 0,
+        ok,
+        strict: options.strict,
         checked: checks.len(),
         failed,
         bundles: checks,
         parity,
+        config_errors,
+        stray_files,
+        missing_required_recipients,
     })
+}
+
+fn verify_sops_config_rules(
+    config: &SopsConfig,
+    strict: bool,
+    required_set: &BTreeSet<&str>,
+    config_errors: &mut Vec<String>,
+    missing_required_recipients: &mut Vec<MissingRecipientFinding>,
+) {
+    if config.rule_count() == 0 {
+        if strict {
+            config_errors.push(".sops.yaml must declare at least one creation_rule".to_owned());
+        }
+        if !required_set.is_empty() {
+            missing_required_recipients.push(MissingRecipientFinding {
+                scope: "creation_rule".to_owned(),
+                target: ".sops.yaml".to_owned(),
+                missing: required_set.iter().map(|r| (*r).to_owned()).collect(),
+            });
+        }
+        return;
+    }
+
+    for rule in config.rules() {
+        if strict && rule.age_recipients.is_empty() {
+            config_errors.push(format!(
+                ".sops.yaml rule {:?}: declares zero valid age recipients",
+                rule.path_regex
+            ));
+        }
+        if !required_set.is_empty() {
+            let present: BTreeSet<&str> = rule.age_recipients.iter().map(String::as_str).collect();
+            let missing: Vec<String> = required_set
+                .difference(&present)
+                .map(|r| (*r).to_owned())
+                .collect();
+            if !missing.is_empty() {
+                missing_required_recipients.push(MissingRecipientFinding {
+                    scope: "creation_rule".to_owned(),
+                    target: rule.path_regex.to_owned(),
+                    missing,
+                });
+            }
+        }
+    }
+}
+
+fn verify_single_bundle(
+    target: &RepoBundlePath,
+    config: &SopsConfig,
+    strict: bool,
+    required_set: &BTreeSet<&str>,
+    inspected_keys: &mut BTreeMap<String, BTreeSet<String>>,
+    missing_required_recipients: &mut Vec<MissingRecipientFinding>,
+) -> BundleCheck {
+    let mut errors = Vec::new();
+    let mut unencrypted_leaves = Vec::new();
+
+    let (key_count, recipient_count) = match inspect_bundle_metadata(&target.abs) {
+        Ok(meta) => {
+            if meta.keys.is_empty() {
+                errors.push("bundle contains zero secret keys".to_owned());
+            }
+            for key in &meta.keys {
+                if let Err(err) = SecretName::parse(key) {
+                    errors.push(err.to_string());
+                }
+            }
+            if strict {
+                unencrypted_leaves = meta.strict_unencrypted_leaves;
+                for leaf in &unencrypted_leaves {
+                    errors.push(format!("leaf {leaf:?} is not SOPS AES256_GCM encrypted"));
+                }
+                if !meta.keys.is_empty()
+                    && meta.strict_encrypted_leaf_count == 0
+                    && unencrypted_leaves.is_empty()
+                {
+                    errors.push("bundle contains zero encrypted leaf values".to_owned());
+                }
+                if !meta.has_strict_mac {
+                    errors.push(
+                        "missing or invalid sops.mac (expected SOPS AES256_GCM envelope)"
+                            .to_owned(),
+                    );
+                }
+                errors.extend(meta.age_metadata_errors);
+            } else {
+                unencrypted_leaves = meta.unencrypted_keys;
+                for leaf in &unencrypted_leaves {
+                    errors.push(format!("key {leaf:?} is not SOPS-encrypted"));
+                }
+                if !meta.has_valid_mac {
+                    errors.push("missing or unencrypted sops.mac".to_owned());
+                }
+            }
+
+            match config.expected_recipients(&target.rel) {
+                Some([]) => {
+                    errors.push(
+                        "matching creation_rule in .sops.yaml declares zero age recipients"
+                            .to_owned(),
+                    );
+                }
+                Some(expected) => {
+                    if meta.age_recipients != expected {
+                        errors.push(format_recipient_drift(expected, &meta.age_recipients));
+                    }
+                }
+                None => {
+                    errors.push("matched no creation_rule in .sops.yaml".to_owned());
+                }
+            }
+
+            if !required_set.is_empty() {
+                let present: BTreeSet<&str> =
+                    meta.age_recipients.iter().map(String::as_str).collect();
+                let missing: Vec<String> = required_set
+                    .difference(&present)
+                    .map(|r| (*r).to_owned())
+                    .collect();
+                if !missing.is_empty() {
+                    errors.push(format!(
+                        "missing required age recipient(s): [{}]",
+                        missing.join(", ")
+                    ));
+                    missing_required_recipients.push(MissingRecipientFinding {
+                        scope: "bundle".to_owned(),
+                        target: target.rel.clone(),
+                        missing,
+                    });
+                }
+            }
+
+            let count = meta.keys.len();
+            let rc = meta.age_recipients.len();
+            inspected_keys.insert(target.rel.clone(), meta.keys.into_iter().collect());
+            (count, rc)
+        }
+        Err(err) => {
+            errors.push(err.to_string());
+            (0, 0)
+        }
+    };
+
+    let ok = errors.is_empty();
+    BundleCheck {
+        path: target.rel.clone(),
+        ok,
+        key_count,
+        recipient_count,
+        errors,
+        unencrypted_leaves,
+    }
+}
+
+struct SecretsDirScan {
+    stray_files: Vec<StrayFileFinding>,
+    bundles: Vec<RepoBundlePath>,
+}
+
+fn scan_secrets_dir(repo: &RepoRoot, secrets_dir: &Path) -> Result<SecretsDirScan, SealError> {
+    let rel_dir = repo.normalize_rel_path(secrets_dir)?;
+    let mut segments = Vec::new();
+    for comp in rel_dir.components() {
+        match comp {
+            Component::Normal(part) => segments.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => {
+                return Err(SealError::PathOutsideRepo {
+                    path: secrets_dir.to_path_buf(),
+                    repo_root: repo.as_path().to_path_buf(),
+                });
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(SealError::Config {
+            context: "validating --secrets-dir".to_owned(),
+            reason: "--secrets-dir must point to a subdirectory inside --repo".to_owned(),
+        });
+    }
+
+    let mut cursor = repo.as_path().to_path_buf();
+    let mut rel_parts = Vec::with_capacity(segments.len());
+    for segment in &segments {
+        cursor.push(segment);
+        rel_parts.push(segment.as_str());
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Ok(SecretsDirScan {
+                        stray_files: vec![StrayFileFinding {
+                            path: rel_parts.join("/"),
+                            reason: "symlinks are disallowed under secrets dir".to_owned(),
+                        }],
+                        bundles: Vec::new(),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Ok(SecretsDirScan {
+                        stray_files: vec![StrayFileFinding {
+                            path: rel_parts.join("/"),
+                            reason: "secrets path is not a directory".to_owned(),
+                        }],
+                        bundles: Vec::new(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(SecretsDirScan {
+                    stray_files: Vec::new(),
+                    bundles: Vec::new(),
+                });
+            }
+            Err(source) => {
+                return Err(SealError::Io {
+                    context: format!("inspecting {}", cursor.display()),
+                    source,
+                });
+            }
+        }
+    }
+
+    let mut findings = Vec::new();
+    let mut bundles = Vec::new();
+    let root_rel = segments.join("/");
+    walk_secrets_dir_strict(&cursor, &root_rel, &mut findings, &mut bundles)?;
+    findings.sort_by(|a, b| a.path.cmp(&b.path));
+    bundles.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(SecretsDirScan {
+        stray_files: findings,
+        bundles,
+    })
+}
+
+fn walk_secrets_dir_strict(
+    dir: &Path,
+    dir_rel: &str,
+    findings: &mut Vec<StrayFileFinding>,
+    bundles: &mut Vec<RepoBundlePath>,
+) -> Result<(), SealError> {
+    let entries = fs::read_dir(dir).map_err(|source| SealError::Io {
+        context: format!("reading directory {}", dir.display()),
+        source,
+    })?;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| SealError::Io {
+            context: format!("reading entry in {}", dir.display()),
+            source,
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| SealError::Io {
+            context: format!("inspecting {}", path.display()),
+            source,
+        })?;
+        let name_owned = entry.file_name().to_string_lossy().into_owned();
+        let rel = format!("{dir_rel}/{name_owned}");
+
+        if file_type.is_symlink() {
+            findings.push(StrayFileFinding {
+                path: rel,
+                reason: "symlinks are disallowed under secrets dir".to_owned(),
+            });
+        } else if file_type.is_dir() {
+            if name_owned == ".git" {
+                findings.push(StrayFileFinding {
+                    path: rel,
+                    reason: "nested .git directory is disallowed under secrets dir".to_owned(),
+                });
+            } else {
+                walk_secrets_dir_strict(&path, &rel, findings, bundles)?;
+            }
+        } else if !file_type.is_file() {
+            findings.push(StrayFileFinding {
+                path: rel,
+                reason: "non-regular file under secrets dir".to_owned(),
+            });
+        } else if BundleFormat::from_path(&path).is_ok() {
+            bundles.push(RepoBundlePath { abs: path, rel });
+        } else if !ALLOWED_NON_BUNDLE_NAMES.contains(&name_owned.as_str()) {
+            findings.push(StrayFileFinding {
+                path: rel,
+                reason: "unencrypted or non-SOPS file under secrets dir".to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn verify_parity_groups(
@@ -868,7 +1205,16 @@ fn format_recipient_drift(expected: &[String], actual: &[String]) -> String {
     let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
     let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
     let missing: Vec<&str> = expected_set.difference(&actual_set).copied().collect();
-    let unexpected: Vec<&str> = actual_set.difference(&expected_set).copied().collect();
+    let unexpected: Vec<String> = actual_set
+        .difference(&expected_set)
+        .map(|recipient| {
+            if validate_age_recipient(recipient).is_ok() {
+                (*recipient).to_owned()
+            } else {
+                redact_recipient_for_error(recipient)
+            }
+        })
+        .collect();
 
     let mut parts = Vec::new();
     if !missing.is_empty() {

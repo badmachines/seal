@@ -258,8 +258,8 @@ pub enum SealError {
         reason: String,
     },
 
-    /// An `age` recipient in `.sops.yaml` failed cryptographic validation.
-    #[error("invalid age recipient {recipient:?} in .sops.yaml: {reason}")]
+    /// An `age` recipient failed cryptographic validation.
+    #[error("invalid age recipient {recipient:?}: {reason}")]
     InvalidAgeRecipient {
         /// The offending recipient string (redacted if a private key was supplied).
         recipient: String,

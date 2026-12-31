@@ -268,7 +268,7 @@ fn validate_serialized_age_key_file(path: &Path) -> Result<&str, SealError> {
     Ok(path_str)
 }
 
-fn format_toml_basic_string(value: &str) -> String {
+pub(crate) fn format_toml_basic_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
