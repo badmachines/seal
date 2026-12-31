@@ -29,11 +29,13 @@ pub const DEFAULT_ENV_PEEL_DEPTH: usize = 2;
 pub const DEFAULT_FORBIDDEN_TEMP_PREFIXES: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
 
 /// Default safe environment variable names allowed through `/usr/bin/env`.
-pub const DEFAULT_SAFE_ENV_PASSTHROUGH_EXACT: &[&str] =
-    &["TF_IN_AUTOMATION", "ANSIBLE_FORCE_COLOR", "NO_COLOR", "CI"];
+pub const DEFAULT_SAFE_ENV_PASSTHROUGH_EXACT: &[&str] = &["TF_IN_AUTOMATION", "NO_COLOR", "CI"];
 
 /// Default safe environment variable prefixes allowed through `/usr/bin/env`.
-pub const DEFAULT_SAFE_ENV_PASSTHROUGH_PREFIXES: &[&str] = &["TF_CLI_ARGS_", "TF_VAR_"];
+///
+/// Intentionally excludes `TF_CLI_ARGS_` (which can inject `-plugin-dir` or
+/// `-out` flags bypassing `ExactBinary` constraints).
+pub const DEFAULT_SAFE_ENV_PASSTHROUGH_PREFIXES: &[&str] = &["TF_VAR_"];
 
 /// Defense-in-depth hard-denied command basenames.
 ///
@@ -50,7 +52,36 @@ pub const HARD_DENIED_BASENAMES: &[&str] = &[
 
 /// Additional dangerous environment prefixes rejected by the broker in both
 /// decrypted bundles and `/usr/bin/env` passthrough.
-pub const BROKER_EXTRA_DANGEROUS_PREFIXES: &[&str] = &["PYTHON", "RUBY", "PERL5", "SUDO_"];
+pub const BROKER_EXTRA_DANGEROUS_PREFIXES: &[&str] = &[
+    "PYTHON", "RUBY", "PERL5", "PERL", "SUDO_", "JUST_", "UV_", "MISE_", "TF_CLI_", "ANSIBLE_",
+    "GIT_", "NODE_", "BUN_", "DENO_", "CARGO_", "RUSTC_",
+];
+
+/// Additional exact environment variable names rejected by the broker (matched
+/// case-insensitively for proxy variables and exact for loader/shell/TLS overrides).
+pub const BROKER_EXTRA_DANGEROUS_EXACT: &[&str] = &[
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "VIRTUAL_ENV",
+    "PROMPT_COMMAND",
+    "CDPATH",
+    "GLOBIGNORE",
+    "PERLLIB",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
 
 /// Long flags strictly forbidden on script interpreters and `uv run python`.
 const FORBIDDEN_INTERPRETER_LONG_FLAGS: &[&str] = &[
@@ -158,7 +189,11 @@ pub struct BundlesConfig {
     pub allow_write: bool,
     /// Canonicalizable root directories containing permitted SOPS bundles.
     pub allowed_roots: Vec<PathBuf>,
-    /// Optional regex patterns denying specific bundle paths (e.g. Tier-0 secrets).
+    /// Optional regex patterns denying specific bundle paths as defense-in-depth.
+    ///
+    /// Note: SOPS MAC does not bind file paths, so cryptographic key separation
+    /// (encrypting Tier-0 bundles to a separate `age` key not configured under
+    /// `[bundles]`) is the primary enforcement boundary.
     pub denied_path_patterns: Vec<String>,
     /// Optional list of callers authorized for `seal broker exec`
     /// (defaults to `[runtime.target_user, "root"]`).
@@ -626,6 +661,8 @@ pub fn verify_root_config_file(
             ),
         ));
     }
+    host.verify_root_ancestors(path, "broker config")
+        .map_err(|reason| config_err(path, reason))?;
     Ok(info)
 }
 
@@ -641,6 +678,7 @@ pub fn is_hard_denied_basename(basename: &str) -> bool {
 pub fn is_dangerous_env_name(name: &str) -> bool {
     is_reserved_env_name(name)
         || is_session_env_name(name)
+        || BROKER_EXTRA_DANGEROUS_EXACT.contains(&name)
         || BROKER_EXTRA_DANGEROUS_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
@@ -662,7 +700,10 @@ pub fn is_dangerous_env_prefix(prefix: &str) -> bool {
             return true;
         }
     }
-    for exact in SESSION_EXACT_NAMES {
+    for exact in SESSION_EXACT_NAMES
+        .iter()
+        .chain(BROKER_EXTRA_DANGEROUS_EXACT.iter())
+    {
         if exact.starts_with(prefix) || prefix.starts_with(exact) {
             return true;
         }

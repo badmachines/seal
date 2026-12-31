@@ -6,6 +6,7 @@
 //! return [`SealError::BrokerUnsupportedPlatform`].
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::SealError;
@@ -75,6 +76,11 @@ pub trait BrokerHost {
         0
     }
 
+    /// Returns `true` if the process was launched setuid (`getuid() != geteuid()`).
+    fn is_setuid(&self) -> bool {
+        false
+    }
+
     /// Returns `SUDO_USER` from the environment if present.
     fn sudo_user(&self) -> Option<String>;
 
@@ -112,6 +118,80 @@ pub trait BrokerHost {
     ///
     /// Returns [`SealError::Io`] or [`SealError::BrokerUnsupportedPlatform`].
     fn lstat_security(&self, path: &Path) -> Result<FileSecurityInfo, SealError>;
+
+    /// Atomically writes `bytes` to `rel_path` beneath canonical `matched_root`
+    /// using component-wise `openat(..., O_NOFOLLOW)`, a CSPRNG temp file,
+    /// fd-based `fchown(uid, gid)` and `fchmod(mode)` before closing, and
+    /// `renameat` on the pinned parent directory descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::SymlinkDisallowed`], [`SealError::BrokerPrivilege`],
+    /// [`SealError::Io`], or [`SealError::BrokerUnsupportedPlatform`].
+    fn write_pinned_atomic(
+        &self,
+        matched_root: &Path,
+        rel_path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), SealError>;
+
+    /// Configures `cmd` to drop privileges to `target` before `exec` when the
+    /// current process is running as real root (used for public-key-only
+    /// `sops encrypt` so it never runs as root).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::BrokerPrivilege`] or [`SealError::BrokerUnsupportedPlatform`].
+    fn configure_child_as_target(
+        &self,
+        cmd: &mut std::process::Command,
+        target: &PasswdEntry,
+    ) -> Result<(), SealError>;
+
+    /// Sets `uid:gid` ownership on an already-open file descriptor (`fchown`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::BrokerPrivilege`] or [`SealError::BrokerUnsupportedPlatform`].
+    fn fchown_file(&self, file: &fs::File, uid: u32, gid: u32) -> Result<(), SealError>;
+
+    /// Verifies that every ancestor directory of `path` (up to `/`) is owned by
+    /// `root_uid()` and is neither group- nor world-writable.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason if any ancestor directory fails validation.
+    fn verify_root_ancestors(&self, path: &Path, label: &str) -> Result<(), String> {
+        let mut cursor = path.parent();
+        while let Some(dir) = cursor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            let info = self.lstat_security(dir).map_err(|err| {
+                format!("{label} ancestor {} is unavailable: {err}", dir.display())
+            })?;
+            if info.uid != self.root_uid() {
+                return Err(format!(
+                    "{label} ancestor {} must be owned by root (uid {}), found uid {}",
+                    dir.display(),
+                    self.root_uid(),
+                    info.uid
+                ));
+            }
+            if !info.is_symlink && info.is_group_or_world_writable() {
+                return Err(format!(
+                    "{label} ancestor {} must not be group- or world-writable (mode {:04o})",
+                    dir.display(),
+                    info.mode & 0o777
+                ));
+            }
+            cursor = dir.parent();
+        }
+        Ok(())
+    }
 
     /// Sets `uid:gid` ownership on `path` without following symlinks (`lchown`).
     ///
@@ -165,6 +245,46 @@ impl RealHost {
     }
 }
 
+/// Generates 16 random bytes formatted as 32 lowercase hex characters using the
+/// OS CSPRNG (`getrandom`) for unpredictable temporary filenames/directories.
+///
+/// # Errors
+///
+/// Returns [`SealError::Io`] if OS randomness fails.
+pub(crate) fn random_hex_suffix() -> Result<String, SealError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| SealError::Io {
+        context: "generating random temporary filename entropy".to_owned(),
+        source: std::io::Error::other(err.to_string()),
+    })?;
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+/// Pinned `openat(..., O_NOFOLLOW)` + CSPRNG temp file + `fchown`/`fchmod` +
+/// `renameat` helper exposed for tests using a mock `BrokerHost` (with
+/// `do_fchown = false` when running unprivileged).
+///
+/// # Errors
+///
+/// Returns [`SealError`] on symlink detection or I/O failure.
+#[cfg(unix)]
+pub fn write_pinned_atomic_unix(
+    matched_root: &Path,
+    rel_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    do_fchown: bool,
+) -> Result<(), SealError> {
+    unix_impl::write_pinned_atomic(matched_root, rel_path, bytes, mode, uid, gid, do_fchown)
+}
+
 /// Returns `true` when the current process is running as root (`geteuid() == 0`).
 #[must_use]
 pub fn current_process_is_root() -> bool {
@@ -187,6 +307,17 @@ impl BrokerHost for RealHost {
         #[cfg(not(unix))]
         {
             u32::MAX
+        }
+    }
+
+    fn is_setuid(&self) -> bool {
+        #[cfg(unix)]
+        {
+            unix_impl::is_setuid()
+        }
+        #[cfg(not(unix))]
+        {
+            false
         }
     }
 
@@ -254,6 +385,54 @@ impl BrokerHost for RealHost {
         }
     }
 
+    fn write_pinned_atomic(
+        &self,
+        matched_root: &Path,
+        rel_path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), SealError> {
+        #[cfg(unix)]
+        {
+            unix_impl::write_pinned_atomic(matched_root, rel_path, bytes, mode, uid, gid, true)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (matched_root, rel_path, bytes, mode, uid, gid);
+            Err(SealError::BrokerUnsupportedPlatform)
+        }
+    }
+
+    fn configure_child_as_target(
+        &self,
+        cmd: &mut std::process::Command,
+        target: &PasswdEntry,
+    ) -> Result<(), SealError> {
+        #[cfg(unix)]
+        {
+            unix_impl::configure_child_as_target(cmd, target)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (cmd, target);
+            Err(SealError::BrokerUnsupportedPlatform)
+        }
+    }
+
+    fn fchown_file(&self, file: &fs::File, uid: u32, gid: u32) -> Result<(), SealError> {
+        #[cfg(unix)]
+        {
+            unix_impl::fchown_file(file, uid, gid)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, uid, gid);
+            Err(SealError::BrokerUnsupportedPlatform)
+        }
+    }
+
     fn chown_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<(), SealError> {
         #[cfg(unix)]
         {
@@ -306,18 +485,20 @@ impl BrokerHost for RealHost {
 mod unix_impl {
     use std::ffi::{CStr, CString, OsStr};
     use std::fs;
-    use std::io;
+    use std::io::{self, Write};
     use std::mem::MaybeUninit;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    use std::path::{Path, PathBuf};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::path::{Component, Path, PathBuf};
     use std::process::Command;
     use std::ptr;
 
     use crate::error::SealError;
     use crate::process::run_command;
 
-    use super::{FileSecurityInfo, PasswdEntry};
+    use super::{FileSecurityInfo, PasswdEntry, random_hex_suffix};
 
     const PASSWD_INITIAL_BUF_LEN: usize = 1024;
     const PASSWD_MAX_BUF_LEN: usize = 64 * 1024;
@@ -325,6 +506,11 @@ mod unix_impl {
     pub(super) fn current_euid() -> u32 {
         // SAFETY: `geteuid` takes no pointers and always succeeds.
         unsafe { libc::geteuid() }
+    }
+
+    pub(super) fn is_setuid() -> bool {
+        // SAFETY: `getuid` and `geteuid` take no pointers and always succeed.
+        unsafe { libc::getuid() != libc::geteuid() }
     }
 
     pub(super) fn lstat_security(path: &Path) -> Result<FileSecurityInfo, SealError> {
@@ -468,6 +654,270 @@ mod unix_impl {
         })
     }
 
+    pub(super) fn fchown_file(file: &fs::File, uid: u32, gid: u32) -> Result<(), SealError> {
+        // SAFETY: `file.as_raw_fd()` is a live open file descriptor borrowed from `file`.
+        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        if rc != 0 {
+            return Err(SealError::BrokerPrivilege {
+                context: format!("fchown {uid}:{gid}"),
+                reason: io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    struct PinnedTmpGuard {
+        dir_fd: libc::c_int,
+        name: CString,
+        persisted: bool,
+    }
+
+    impl Drop for PinnedTmpGuard {
+        fn drop(&mut self) {
+            if !self.persisted {
+                // SAFETY: `dir_fd` is alive for the lifetime of `PinnedTmpGuard`
+                // and `name` is a valid NUL-terminated filename.
+                let _ = unsafe { libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0) };
+            }
+        }
+    }
+
+    fn open_pinned_parent_dir(matched_root: &Path, rel_dir: &Path) -> Result<OwnedFd, SealError> {
+        let root_c = CString::new(matched_root.as_os_str().as_bytes()).map_err(|err| {
+            SealError::BrokerPrivilege {
+                context: format!("opening root {}", matched_root.display()),
+                reason: format!("NUL byte at offset {}", err.nul_position()),
+            }
+        })?;
+        // SAFETY: `root_c` is NUL-terminated; `O_DIRECTORY | O_CLOEXEC` opens a dir fd.
+        let root_fd = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            return Err(SealError::Io {
+                context: format!("opening canonical root {}", matched_root.display()),
+                source: io::Error::last_os_error(),
+            });
+        }
+        // SAFETY: `root_fd >= 0` is a newly opened owned file descriptor.
+        let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+        for comp in rel_dir.components() {
+            match comp {
+                Component::Normal(part) => {
+                    let part_c = CString::new(part.as_bytes()).map_err(|err| {
+                        SealError::BrokerPrivilege {
+                            context: "traversing pinned directory".to_owned(),
+                            reason: format!("NUL byte at offset {}", err.nul_position()),
+                        }
+                    })?;
+                    // SAFETY: `cur_fd` is a valid open directory fd and `part_c` is NUL-terminated.
+                    let next_fd = unsafe {
+                        libc::openat(
+                            cur_fd.as_raw_fd(),
+                            part_c.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if next_fd < 0 {
+                        let os_err = io::Error::last_os_error();
+                        if os_err.raw_os_error() == Some(libc::ELOOP)
+                            || os_err.raw_os_error() == Some(libc::ENOTDIR)
+                        {
+                            return Err(SealError::SymlinkDisallowed {
+                                path: matched_root.join(rel_dir),
+                            });
+                        }
+                        return Err(SealError::Io {
+                            context: format!(
+                                "opening pinned directory component {}",
+                                part.to_string_lossy()
+                            ),
+                            source: os_err,
+                        });
+                    }
+                    // SAFETY: `next_fd >= 0` is a newly opened owned file descriptor.
+                    cur_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+                }
+                Component::CurDir => {}
+                _ => {
+                    return Err(SealError::BrokerDenied {
+                        reason: format!(
+                            "disallowed path traversal component in {}",
+                            rel_dir.display()
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(cur_fd)
+    }
+
+    pub(super) fn write_pinned_atomic(
+        matched_root: &Path,
+        rel_path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        do_fchown: bool,
+    ) -> Result<(), SealError> {
+        let file_name = rel_path
+            .file_name()
+            .ok_or_else(|| SealError::BrokerDenied {
+                reason: format!("invalid target bundle path {}", rel_path.display()),
+            })?;
+        let rel_parent = rel_path.parent().unwrap_or_else(|| Path::new(""));
+        let dir_fd = open_pinned_parent_dir(matched_root, rel_parent)?;
+
+        let target_c =
+            CString::new(file_name.as_bytes()).map_err(|err| SealError::BrokerPrivilege {
+                context: "validating target filename".to_owned(),
+                reason: format!("NUL byte at offset {}", err.nul_position()),
+            })?;
+        reject_symlink_in_dir(dir_fd.as_raw_fd(), &target_c, &matched_root.join(rel_path))?;
+
+        let suffix = random_hex_suffix()?;
+        let tmp_name = format!(".seal-broker-write-{suffix}");
+        let tmp_c = CString::new(tmp_name.as_str()).map_err(|err| SealError::BrokerPrivilege {
+            context: "creating temp filename".to_owned(),
+            reason: format!("NUL byte at offset {}", err.nul_position()),
+        })?;
+
+        let create_mode: libc::c_uint = 0o600;
+        // SAFETY: `dir_fd` is a valid pinned directory fd and `tmp_c` is NUL-terminated.
+        // `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` guarantees exclusive creation.
+        let raw_fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                create_mode,
+            )
+        };
+        if raw_fd < 0 {
+            return Err(SealError::Io {
+                context: format!("creating pinned temp file {tmp_name}"),
+                source: io::Error::last_os_error(),
+            });
+        }
+        // SAFETY: `raw_fd >= 0` is a newly created exclusive file descriptor.
+        let mut file = unsafe { fs::File::from_raw_fd(raw_fd) };
+        let mut guard = PinnedTmpGuard {
+            dir_fd: dir_fd.as_raw_fd(),
+            name: tmp_c,
+            persisted: false,
+        };
+
+        file.write_all(bytes).map_err(|source| SealError::Io {
+            context: format!("writing pinned temp file {tmp_name}"),
+            source,
+        })?;
+        file.sync_all().map_err(|source| SealError::Io {
+            context: format!("syncing pinned temp file {tmp_name}"),
+            source,
+        })?;
+        if do_fchown {
+            fchown_file(&file, uid, gid)?;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            .map_err(|source| SealError::Io {
+                context: format!("fchmod {:04o} on pinned temp file {tmp_name}", mode & 0o777),
+                source,
+            })?;
+        drop(file);
+
+        reject_symlink_in_dir(dir_fd.as_raw_fd(), &target_c, &matched_root.join(rel_path))?;
+
+        // SAFETY: Both `dir_fd` and C strings are live and valid.
+        let rc = unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                guard.name.as_ptr(),
+                dir_fd.as_raw_fd(),
+                target_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(SealError::Io {
+                context: format!(
+                    "renameat {tmp_name} -> {}",
+                    matched_root.join(rel_path).display()
+                ),
+                source: io::Error::last_os_error(),
+            });
+        }
+        guard.persisted = true;
+        Ok(())
+    }
+
+    fn reject_symlink_in_dir(
+        dir_fd: libc::c_int,
+        target_c: &CString,
+        display_path: &Path,
+    ) -> Result<(), SealError> {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir_fd` is a valid directory fd, `target_c` is NUL-terminated,
+        // and `st` is a valid writable pointer.
+        let rc = unsafe {
+            libc::fstatat(
+                dir_fd,
+                target_c.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `fstatat` succeeded so `st` is initialized.
+            let mode = unsafe { st.assume_init().st_mode };
+            if (mode & libc::S_IFMT) == libc::S_IFLNK {
+                return Err(SealError::SymlinkDisallowed {
+                    path: display_path.to_path_buf(),
+                });
+            }
+            if (mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(SealError::NotARegularFile {
+                    path: display_path.to_path_buf(),
+                });
+            }
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(SealError::Io {
+                    context: format!("fstatat {}", display_path.display()),
+                    source: err,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn configure_child_as_target(
+        cmd: &mut Command,
+        target: &PasswdEntry,
+    ) -> Result<(), SealError> {
+        if target.uid == 0 {
+            return Err(SealError::BrokerPrivilege {
+                context: "configuring unprivileged child".to_owned(),
+                reason: "refusing to run child as root (uid 0)".to_owned(),
+            });
+        }
+        let target_clone = target.clone();
+        // SAFETY: Runs in the forked child right before `exec`. Only performs
+        // privilege drop syscalls (`initgroups`, `setgid`, `setuid`, `prctl`)
+        // on owned data cloned before `fork`.
+        unsafe {
+            cmd.pre_exec(move || {
+                drop_privileges(&target_clone, true)
+                    .map_err(|err| io::Error::other(err.to_string()))
+            })
+        };
+        Ok(())
+    }
+
     pub(super) fn chown_owner(path: &Path, uid: u32, gid: u32) -> Result<(), SealError> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|err| {
             SealError::BrokerPrivilege {
@@ -498,8 +948,10 @@ mod unix_impl {
 
     #[cfg(target_os = "linux")]
     fn set_non_dumpable() -> Result<(), SealError> {
-        // SAFETY: `PR_SET_DUMPABLE` takes integer arguments only.
-        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+        let zero: libc::c_ulong = 0;
+        // SAFETY: `PR_SET_DUMPABLE` takes integer arguments; Linux/musl variadic
+        // `prctl(int, ...)` reads args 2..5 as `unsigned long` (`c_ulong`).
+        let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, zero, zero, zero, zero) };
         if rc != 0 {
             return Err(SealError::BrokerPrivilege {
                 context: "prctl(PR_SET_DUMPABLE, 0)".to_owned(),
@@ -516,8 +968,11 @@ mod unix_impl {
 
     #[cfg(target_os = "linux")]
     fn set_no_new_privs() -> Result<(), SealError> {
-        // SAFETY: `PR_SET_NO_NEW_PRIVS` takes integer arguments only.
-        let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        let zero: libc::c_ulong = 0;
+        let one: libc::c_ulong = 1;
+        // SAFETY: `PR_SET_NO_NEW_PRIVS` takes integer arguments; Linux/musl variadic
+        // `prctl(int, ...)` reads args 2..5 as `unsigned long` (`c_ulong`).
+        let rc = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, zero, zero, zero) };
         if rc != 0 {
             return Err(SealError::BrokerPrivilege {
                 context: "prctl(PR_SET_NO_NEW_PRIVS, 1)".to_owned(),
@@ -533,7 +988,13 @@ mod unix_impl {
     }
 
     fn call_initgroups(c_name: &CString, gid: u32) -> Result<(), SealError> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
         let rc = {
             let basegid = libc::c_int::try_from(gid).map_err(|err| SealError::BrokerPrivilege {
                 context: "initgroups".to_owned(),
@@ -543,7 +1004,13 @@ mod unix_impl {
             unsafe { libc::initgroups(c_name.as_ptr(), basegid) }
         };
 
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
         let rc = {
             // SAFETY: `c_name` is a valid NUL-terminated C string.
             unsafe { libc::initgroups(c_name.as_ptr(), gid) }

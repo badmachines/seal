@@ -2,17 +2,18 @@
 //!
 //! Opt-in via `[bundles] enabled = true` and `allow_write = true` (default
 //! `false`). All secret values travel exclusively over stdin/RAM in `Zeroizing`
-//! buffers, are never passed in `argv` or echoed to stdout/stderr, and preserve
-//! the unprivileged `target_user` ownership and file mode via atomic rename.
+//! buffers, are never passed in `argv` or echoed to stdout/stderr, and commit
+//! via component-wise `openat(..., O_NOFOLLOW)`, CSPRNG temp files, fd-based
+//! `fchown`/`fchmod`, and `renameat` on the pinned parent directory.
 
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex::Regex;
+use serde_json::Value as JsonValue;
 use zeroize::Zeroizing;
 
 use crate::atomic_fs::{create_private_dir, normalize_parent_dir};
@@ -21,19 +22,18 @@ use crate::model::{
     BundleFormat, DeserializedSecret, SecretName, SecretValue, UnsetMode, UnsetOutcome,
     WriteOutcome, WriteStatus,
 };
+use crate::policy::SopsConfig;
 use crate::process::run_secret_command;
 use crate::sops::inspect_bundle_metadata;
 
 use super::config::{BrokerConfig, BrokerKeySource};
 use super::policy::{ensure_no_intra_root_symlink, find_matching_root, reject_if_in_temp};
-use super::privilege::{BrokerHost, PasswdEntry, RealHost};
+use super::privilege::{BrokerHost, PasswdEntry, RealHost, random_hex_suffix};
 use super::{
     authorize_caller, decrypt_bundle_isolated, enforce_sudo_config_lock, fetch_op_age_key_isolated,
     resolve_caller_username, resolve_non_root_target, set_unix_mode, validate_broker_secret_name,
     validate_exec_bundle_path, verify_key_source_security, verify_root_executable,
 };
-
-static WRITE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `true` when `config_path` exists as a regular non-symlink file and
 /// declares `[bundles] enabled = true` and `allow_write = true` (zero decryption).
@@ -85,24 +85,21 @@ pub fn broker_set_key_with_host(
     let target_bundle = resolve_writable_bundle(bundle_path, &ctx, host)?;
     let mut op_key_cache = BTreeMap::new();
 
-    let status = write_entries_to_bundle(
-        &ctx,
-        &target_bundle,
-        &BTreeMap::from([(validated_key.clone(), value.clone())]),
-        &mut op_key_cache,
-        host,
-    )?;
+    let entries = BTreeMap::from([(validated_key.clone(), value.clone())]);
+    let outcomes =
+        write_entries_to_bundle(&ctx, &target_bundle, &entries, &mut op_key_cache, host)?;
     op_key_cache.clear();
 
-    Ok(WriteOutcome {
-        bundle: target_bundle.display_path(),
-        key: validated_key.as_str().to_owned(),
-        status,
-    })
+    outcomes
+        .into_iter()
+        .next()
+        .ok_or_else(|| SealError::BrokerDenied {
+            reason: "no write outcome produced".to_owned(),
+        })
 }
 
-/// Removes a secret key from an existing SOPS bundle using the root-only broker
-/// key source, preserving `target_user` ownership and file permissions.
+/// Removes a secret key from an existing `target_user`-owned SOPS bundle using
+/// the root-only broker key source, preserving ownership and file permissions.
 ///
 /// # Errors
 ///
@@ -130,7 +127,7 @@ pub fn broker_unset_key_with_host(
 ) -> Result<UnsetOutcome, SealError> {
     let ctx = prepare_write_context(config_path, "seal broker unset", host)?;
     let validated_key = validate_broker_secret_name(key.as_str())?;
-    let canon = validate_exec_bundle_path(
+    let (canon, matched_root) = validate_exec_bundle_path(
         bundle_path,
         &ctx.config.bundles.allowed_roots,
         &ctx.denied_patterns,
@@ -138,7 +135,16 @@ pub fn broker_unset_key_with_host(
         ctx.target.uid,
         host,
     )?;
-    let file_mode = host.lstat_security(&canon)?.mode & 0o777;
+    let info = host.lstat_security(&canon)?;
+    require_target_owned_for_write(&canon, info.uid, &ctx.target)?;
+    let file_mode = info.mode & 0o777;
+    let rel_path = canon
+        .strip_prefix(&matched_root)
+        .map_err(|err| SealError::BrokerDenied {
+            reason: format!("computing relative bundle path failed: {err}"),
+        })?
+        .to_path_buf();
+
     let meta = inspect_bundle_metadata(&canon)?;
     let present = meta.keys.iter().any(|k| k == validated_key.as_str());
     if !present {
@@ -160,7 +166,14 @@ pub fn broker_unset_key_with_host(
         run_sops_unset_on_temp_copy(&ctx, &canon, &validated_key, &mut op_key_cache)?;
     op_key_cache.clear();
 
-    write_ciphertext_atomic_as_target(&canon, &updated_ciphertext, file_mode, &ctx.target, host)?;
+    host.write_pinned_atomic(
+        &matched_root,
+        &rel_path,
+        &updated_ciphertext,
+        file_mode,
+        ctx.target.uid,
+        ctx.target.gid,
+    )?;
 
     Ok(UnsetOutcome {
         bundle: canon.display().to_string(),
@@ -170,8 +183,9 @@ pub fn broker_unset_key_with_host(
 }
 
 /// Reads a `{ "<bundle>": { "<KEY>": "<value>" } }` JSON deliveries payload
-/// from `reader`, validates EVERY bundle path and secret name/value BEFORE
-/// mutating disk, and writes each bundle atomically via the root-only key source.
+/// from `reader`, validates EVERY bundle path (rejecting duplicates) and secret
+/// name/value BEFORE mutating disk, and writes each bundle atomically via the
+/// root-only key source.
 ///
 /// # Errors
 ///
@@ -227,8 +241,10 @@ pub fn broker_deliver_from_reader_with_host<R: Read>(
         host.current_dir()?.join(base_dir)
     };
 
-    // Validate EVERY bundle path and EVERY key/value before decrypting or writing anything.
+    // Validate EVERY bundle path (rejecting canonical aliases/duplicates) and
+    // EVERY key/value before decrypting or writing anything.
     let mut planned = Vec::with_capacity(raw_map.len());
+    let mut seen_targets = BTreeSet::new();
     for (raw_bundle, raw_entries) in raw_map {
         if raw_entries.is_empty() {
             return Err(SealError::InvalidDeliveries {
@@ -244,6 +260,14 @@ pub fn broker_deliver_from_reader_with_host<R: Read>(
             }
         };
         let target_bundle = resolve_writable_bundle(&candidate, &ctx, host)?;
+        if !seen_targets.insert(target_bundle.abs_path.clone()) {
+            return Err(SealError::InvalidDeliveries {
+                reason: format!(
+                    "duplicate bundle target {} in deliveries payload",
+                    target_bundle.abs_path.display()
+                ),
+            });
+        }
         let mut entries = BTreeMap::new();
         for (raw_key, raw_val) in raw_entries {
             let key = validate_broker_secret_name(&raw_key)?;
@@ -256,34 +280,9 @@ pub fn broker_deliver_from_reader_with_host<R: Read>(
     let mut op_key_cache = BTreeMap::new();
     let mut outcomes = Vec::new();
     for (target_bundle, entries) in planned {
-        let display_bundle = target_bundle.display_path();
-        if target_bundle.exists {
-            for (key, val) in &entries {
-                let single = BTreeMap::from([(key.clone(), val.clone())]);
-                let status = write_entries_to_bundle(
-                    &ctx,
-                    &target_bundle,
-                    &single,
-                    &mut op_key_cache,
-                    host,
-                )?;
-                outcomes.push(WriteOutcome {
-                    bundle: display_bundle.clone(),
-                    key: key.as_str().to_owned(),
-                    status,
-                });
-            }
-        } else {
-            let status =
-                write_entries_to_bundle(&ctx, &target_bundle, &entries, &mut op_key_cache, host)?;
-            for key in entries.keys() {
-                outcomes.push(WriteOutcome {
-                    bundle: display_bundle.clone(),
-                    key: key.as_str().to_owned(),
-                    status,
-                });
-            }
-        }
+        let batch_outcomes =
+            write_entries_to_bundle(&ctx, &target_bundle, &entries, &mut op_key_cache, host)?;
+        outcomes.extend(batch_outcomes);
     }
     op_key_cache.clear();
     Ok(outcomes)
@@ -298,6 +297,8 @@ struct WriteContext {
 
 struct WritableBundle {
     abs_path: PathBuf,
+    matched_root: PathBuf,
+    rel_path: PathBuf,
     format: BundleFormat,
     exists: bool,
     mode: u32,
@@ -309,6 +310,24 @@ impl WritableBundle {
     fn display_path(&self) -> String {
         self.abs_path.display().to_string()
     }
+}
+
+fn require_target_owned_for_write(
+    path: &Path,
+    owner_uid: u32,
+    target: &PasswdEntry,
+) -> Result<(), SealError> {
+    if owner_uid != target.uid {
+        return Err(SealError::BrokerDenied {
+            reason: format!(
+                "refusing to overwrite bundle {} owned by uid {owner_uid} (must be owned by target_user {:?}, uid {})",
+                path.display(),
+                target.name,
+                target.uid
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn prepare_write_context(
@@ -378,7 +397,7 @@ fn resolve_writable_bundle(
 
     match host.lstat_security(&abs_path) {
         Ok(_) => {
-            let canon = validate_exec_bundle_path(
+            let (canon, matched_root) = validate_exec_bundle_path(
                 &abs_path,
                 &ctx.config.bundles.allowed_roots,
                 &ctx.denied_patterns,
@@ -386,13 +405,22 @@ fn resolve_writable_bundle(
                 ctx.target.uid,
                 host,
             )?;
+            let info = host.lstat_security(&canon)?;
+            require_target_owned_for_write(&canon, info.uid, &ctx.target)?;
             let format = BundleFormat::from_path(&canon)?;
-            let mode = host.lstat_security(&canon)?.mode & 0o777;
+            let rel_path = canon
+                .strip_prefix(&matched_root)
+                .map_err(|err| SealError::BrokerDenied {
+                    reason: format!("computing relative bundle path failed: {err}"),
+                })?
+                .to_path_buf();
             Ok(WritableBundle {
                 abs_path: canon,
+                matched_root,
+                rel_path,
                 format,
                 exists: true,
-                mode,
+                mode: info.mode & 0o777,
                 repo_root: None,
                 repo_rel: None,
             })
@@ -409,6 +437,17 @@ fn resolve_new_bundle_target(
     ctx: &WriteContext,
     host: &dyn BrokerHost,
 ) -> Result<WritableBundle, SealError> {
+    if abs_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(SealError::BrokerDenied {
+            reason: format!(
+                "new bundle path {} contains disallowed parent traversal ('..')",
+                abs_path.display()
+            ),
+        });
+    }
     let format = BundleFormat::from_path(abs_path)?;
     let parent = normalize_parent_dir(abs_path);
     let file_name = abs_path
@@ -417,8 +456,6 @@ fn resolve_new_bundle_target(
             reason: format!("invalid bundle path {}", abs_path.display()),
         })?;
 
-    // Parent directory must already exist (no implicit arbitrary dir creation)
-    // and canonicalize inside `bundles.allowed_roots` without symlinks.
     let canon_parent = fs::canonicalize(parent).map_err(|err| SealError::BrokerDenied {
         reason: format!(
             "parent directory {} for new bundle is unavailable: {err}",
@@ -437,7 +474,7 @@ fn resolve_new_bundle_target(
             abs_path.display()
         ),
     })?;
-    ensure_no_intra_root_symlink(parent, &matched_root, host)
+    ensure_no_intra_root_symlink(parent, &matched_root, &canon_parent, host)
         .map_err(|reason| SealError::BrokerDenied { reason })?;
 
     let target_abs = canon_parent.join(file_name);
@@ -452,10 +489,19 @@ fn resolve_new_bundle_target(
         }
     }
 
-    let (repo_root, repo_rel) = find_enclosing_sops_repo(&canon_parent, &matched_root, file_name)?;
+    let (repo_root, repo_rel) =
+        find_enclosing_sops_repo(&canon_parent, &matched_root, file_name, &ctx.target, host)?;
+    let rel_path = target_abs
+        .strip_prefix(&matched_root)
+        .map_err(|err| SealError::BrokerDenied {
+            reason: format!("computing relative bundle path failed: {err}"),
+        })?
+        .to_path_buf();
 
     Ok(WritableBundle {
         abs_path: target_abs,
+        matched_root,
+        rel_path,
         format,
         exists: false,
         mode: 0o600,
@@ -468,13 +514,42 @@ fn find_enclosing_sops_repo(
     canon_parent: &Path,
     matched_root: &Path,
     file_name: &std::ffi::OsStr,
+    target: &PasswdEntry,
+    host: &dyn BrokerHost,
 ) -> Result<(PathBuf, String), SealError> {
     let mut cursor = Some(canon_parent);
     while let Some(dir) = cursor {
         if !dir.starts_with(matched_root) {
             break;
         }
-        if dir.join(".sops.yaml").is_file() {
+        let sops_yaml = dir.join(".sops.yaml");
+        if let Ok(info) = host.lstat_security(&sops_yaml) {
+            if info.is_symlink {
+                return Err(SealError::SymlinkDisallowed { path: sops_yaml });
+            }
+            if !info.is_file {
+                return Err(SealError::NotARegularFile { path: sops_yaml });
+            }
+            if info.uid != target.uid && info.uid != host.root_uid() {
+                return Err(SealError::BrokerDenied {
+                    reason: format!(
+                        "{} has untrusted owner uid {}",
+                        sops_yaml.display(),
+                        info.uid
+                    ),
+                });
+            }
+            if info.is_group_or_world_writable() {
+                return Err(SealError::BrokerDenied {
+                    reason: format!(
+                        "{} must not be group- or world-writable (mode {:04o})",
+                        sops_yaml.display(),
+                        info.mode & 0o777
+                    ),
+                });
+            }
+            validate_plain_age_only_sops_yaml(&sops_yaml)?;
+
             let rel_path = canon_parent
                 .strip_prefix(dir)
                 .map_err(|err| SealError::BrokerDenied {
@@ -495,11 +570,123 @@ fn find_enclosing_sops_repo(
     }
     Err(SealError::BrokerDenied {
         reason: format!(
-            "creating new bundle in {} requires an enclosing .sops.yaml inside {}",
+            "creating new bundle in {} requires an enclosing regular .sops.yaml inside {}",
             canon_parent.display(),
             matched_root.display()
         ),
     })
+}
+
+/// Pre-validates `.sops.yaml` so broker-created bundles only ever use plain
+/// `age` public recipients (no `pgp`, `kms`, `gcp_kms`, `azure_kv`,
+/// `hc_vault_transit_uri`, or external `age` plugins).
+fn validate_plain_age_only_sops_yaml(path: &Path) -> Result<(), SealError> {
+    const ALLOWED_RULE_KEYS: &[&str] = &[
+        "path_regex",
+        "filename_regex",
+        "encrypted_regex",
+        "unencrypted_regex",
+        "encrypted_suffix",
+        "unencrypted_suffix",
+        "age",
+        "key_groups",
+    ];
+
+    let content = fs::read_to_string(path).map_err(|source| SealError::Io {
+        context: format!("reading {}", path.display()),
+        source,
+    })?;
+    // First validate cryptographic age recipient syntax via SopsConfig.
+    let parsed = SopsConfig::parse(&content)?;
+    let _ = parsed.rule_count();
+
+    let doc: JsonValue = serde_saphyr::from_str(&content).map_err(|err| SealError::Yaml {
+        context: format!("validating {}", path.display()),
+        reason: match err.location() {
+            Some(loc) => format!(
+                "invalid YAML (line {}, column {})",
+                loc.line(),
+                loc.column()
+            ),
+            None => "invalid YAML syntax".to_owned(),
+        },
+    })?;
+
+    if let Some(rules) = doc.get("creation_rules").and_then(JsonValue::as_array) {
+        for rule in rules {
+            let Some(map) = rule.as_object() else {
+                return Err(SealError::BrokerDenied {
+                    reason: format!("{} contains non-object creation_rule", path.display()),
+                });
+            };
+            for key in map.keys() {
+                if !ALLOWED_RULE_KEYS.contains(&key.as_str()) {
+                    return Err(SealError::BrokerDenied {
+                        reason: format!(
+                            "{} uses disallowed creation_rule key {key:?} (broker write supports plain age recipients only)",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+            if let Some(age_csv) = map.get("age").and_then(JsonValue::as_str) {
+                reject_plugin_age_recipients(age_csv, path)?;
+            }
+            if let Some(groups) = map.get("key_groups").and_then(JsonValue::as_array) {
+                for group in groups {
+                    let Some(gmap) = group.as_object() else {
+                        return Err(SealError::BrokerDenied {
+                            reason: format!("{} contains non-object key_group", path.display()),
+                        });
+                    };
+                    for gkey in gmap.keys() {
+                        if gkey != "age" {
+                            return Err(SealError::BrokerDenied {
+                                reason: format!(
+                                    "{} key_group uses disallowed backend {gkey:?} (plain age only)",
+                                    path.display()
+                                ),
+                            });
+                        }
+                    }
+                    if let Some(items) = gmap.get("age").and_then(JsonValue::as_array) {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                reject_plugin_age_recipients(s, path)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_plugin_age_recipients(csv: &str, path: &Path) -> Result<(), SealError> {
+    for raw in csv.split(',') {
+        let recipient = raw.trim();
+        if recipient.is_empty() {
+            continue;
+        }
+        // Standard X25519 recipients start with `age1` (62 chars, single `1` separator)
+        // and native PQ recipients start with `age1pq1`. Hardware/external plugin
+        // recipients have a second `1` after a plugin name (e.g. `age1yubikey1...`).
+        let is_plain_x25519 =
+            recipient.starts_with("age1") && !recipient[4..].contains('1') && recipient.len() == 62;
+        let is_plain_pq = recipient.starts_with("age1pq1")
+            && recipient.len() > 7
+            && !recipient[7..].contains('1');
+        if !is_plain_x25519 && !is_plain_pq {
+            return Err(SealError::BrokerDenied {
+                reason: format!(
+                    "{} declares non-standard or plugin age recipient (plain age1/age1pq1 only)",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn write_entries_to_bundle(
@@ -508,7 +695,8 @@ fn write_entries_to_bundle(
     entries: &BTreeMap<SecretName, SecretValue>,
     op_key_cache: &mut BTreeMap<String, SecretValue>,
     host: &dyn BrokerHost,
-) -> Result<WriteStatus, SealError> {
+) -> Result<Vec<WriteOutcome>, SealError> {
+    let display_bundle = bundle.display_path();
     if !bundle.exists {
         let repo_root = bundle
             .repo_root
@@ -522,21 +710,31 @@ fn write_entries_to_bundle(
             .ok_or_else(|| SealError::BrokerDenied {
                 reason: "missing relative path for new bundle".to_owned(),
             })?;
-        let encrypted = run_sops_encrypt_new_isolated(
+        let encrypted = run_sops_encrypt_new_as_target(
             &ctx.config.runtime.sops_binary,
             repo_root,
             rel,
             bundle.format,
             entries,
-        )?;
-        write_ciphertext_atomic_as_target(
-            &bundle.abs_path,
-            encrypted.as_bytes(),
-            bundle.mode,
             &ctx.target,
             host,
         )?;
-        return Ok(WriteStatus::Created);
+        host.write_pinned_atomic(
+            &bundle.matched_root,
+            &bundle.rel_path,
+            encrypted.as_bytes(),
+            bundle.mode,
+            ctx.target.uid,
+            ctx.target.gid,
+        )?;
+        return Ok(entries
+            .keys()
+            .map(|key| WriteOutcome {
+                bundle: display_bundle.clone(),
+                key: key.as_str().to_owned(),
+                status: WriteStatus::Created,
+            })
+            .collect());
     }
 
     let held = decrypt_bundle_isolated(
@@ -546,17 +744,39 @@ fn write_entries_to_bundle(
         &ctx.key_source,
         op_key_cache,
     )?;
-    let all_unchanged = entries
-        .iter()
-        .all(|(k, v)| held.get(k.as_str()).is_some_and(|existing| existing == v));
-    drop(held);
-    if all_unchanged {
-        return Ok(WriteStatus::Unchanged);
-    }
 
-    let updated = run_sops_set_on_temp_copy(ctx, bundle, entries, op_key_cache)?;
-    write_ciphertext_atomic_as_target(&bundle.abs_path, &updated, bundle.mode, &ctx.target, host)?;
-    Ok(WriteStatus::Written)
+    let mut changed: BTreeMap<SecretName, SecretValue> = BTreeMap::new();
+    let mut outcomes = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if held.get(k.as_str()).is_some_and(|existing| existing == v) {
+            outcomes.push(WriteOutcome {
+                bundle: display_bundle.clone(),
+                key: k.as_str().to_owned(),
+                status: WriteStatus::Unchanged,
+            });
+        } else {
+            changed.insert(k.clone(), v.clone());
+            outcomes.push(WriteOutcome {
+                bundle: display_bundle.clone(),
+                key: k.as_str().to_owned(),
+                status: WriteStatus::Written,
+            });
+        }
+    }
+    drop(held);
+
+    if !changed.is_empty() {
+        let updated = run_sops_set_on_temp_copy(ctx, bundle, &changed, op_key_cache)?;
+        host.write_pinned_atomic(
+            &bundle.matched_root,
+            &bundle.rel_path,
+            &updated,
+            bundle.mode,
+            ctx.target.uid,
+            ctx.target.gid,
+        )?;
+    }
+    Ok(outcomes)
 }
 
 struct TempDirGuard {
@@ -565,8 +785,8 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn create(prefix: &str) -> Result<Self, SealError> {
-        let seq = WRITE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        let suffix = random_hex_suffix()?;
+        let path = std::env::temp_dir().join(format!("{prefix}-{suffix}"));
         create_private_dir(&path)?;
         Ok(Self { path })
     }
@@ -709,12 +929,16 @@ fn run_sops_unset_on_temp_copy(
     })
 }
 
-fn run_sops_encrypt_new_isolated(
+/// Encrypts a brand-new bundle using ONLY public recipients from `.sops.yaml`,
+/// dropping child privileges to `target` so `sops encrypt` NEVER runs as root.
+fn run_sops_encrypt_new_as_target(
     sops_binary: &Path,
     repo_root: &Path,
     rel_path: &str,
     format: BundleFormat,
     entries: &BTreeMap<SecretName, SecretValue>,
+    target: &PasswdEntry,
+    host: &dyn BrokerHost,
 ) -> Result<String, SealError> {
     let mut plain: BTreeMap<&str, &str> = BTreeMap::new();
     for (k, v) in entries {
@@ -730,7 +954,7 @@ fn run_sops_encrypt_new_isolated(
     cmd.current_dir(repo_root)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("HOME", "/root")
+        .env("HOME", &target.home)
         .arg("--disable-version-check")
         .arg("--config")
         .arg(&config_path)
@@ -741,6 +965,7 @@ fn run_sops_encrypt_new_isolated(
         .arg(format.sops_type())
         .arg("--filename-override")
         .arg(rel_path);
+    host.configure_child_as_target(&mut cmd, target)?;
 
     let label = sops_binary.display().to_string();
     let mut encrypted = run_secret_command(&mut cmd, &label, Some(&payload))?;
@@ -749,86 +974,4 @@ fn run_sops_encrypt_new_isolated(
         .ok_or_else(|| SealError::InvalidUtf8 {
             context: "reading encrypted sops output".to_owned(),
         })
-}
-
-struct TargetTempFile {
-    path: PathBuf,
-    persisted: bool,
-}
-
-impl Drop for TargetTempFile {
-    fn drop(&mut self) {
-        if !self.persisted {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn write_ciphertext_atomic_as_target(
-    target_path: &Path,
-    bytes: &[u8],
-    mode: u32,
-    target_user: &PasswdEntry,
-    host: &dyn BrokerHost,
-) -> Result<(), SealError> {
-    if let Ok(info) = host.lstat_security(target_path)
-        && info.is_symlink
-    {
-        return Err(SealError::SymlinkDisallowed {
-            path: target_path.to_path_buf(),
-        });
-    }
-
-    let parent = normalize_parent_dir(target_path);
-    let seq = WRITE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".seal-broker-write-{}-{seq}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-    };
-
-    let mut file = opts.open(&tmp_path).map_err(|source| SealError::Io {
-        context: format!("creating temp ciphertext file {}", tmp_path.display()),
-        source,
-    })?;
-    let mut guard = TargetTempFile {
-        path: tmp_path.clone(),
-        persisted: false,
-    };
-
-    file.write_all(bytes).map_err(|source| SealError::Io {
-        context: format!("writing temp ciphertext file {}", tmp_path.display()),
-        source,
-    })?;
-    file.sync_all().map_err(|source| SealError::Io {
-        context: format!("syncing temp ciphertext file {}", tmp_path.display()),
-        source,
-    })?;
-    drop(file);
-
-    host.chown_owner(&tmp_path, target_user.uid, target_user.gid)?;
-    set_unix_mode(&tmp_path, mode)?;
-
-    if let Ok(info) = host.lstat_security(target_path)
-        && info.is_symlink
-    {
-        return Err(SealError::SymlinkDisallowed {
-            path: target_path.to_path_buf(),
-        });
-    }
-
-    fs::rename(&tmp_path, target_path).map_err(|source| SealError::Io {
-        context: format!(
-            "renaming {} to {}",
-            tmp_path.display(),
-            target_path.display()
-        ),
-        source,
-    })?;
-    guard.persisted = true;
-    Ok(())
 }

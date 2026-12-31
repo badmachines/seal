@@ -687,12 +687,12 @@ fn cmd_broker_check(
         write_line(
             out,
             &format!(
-                "{status}\t{}\t(schema={}, user={}, profiles={}, bundles_exec={})",
+                "{status}\t{}\t(schema={}, user={}, profiles={}, bundles={})",
                 report.config_path.display(),
                 report.schema_version,
                 report.target_user,
                 report.profiles_checked,
-                report.bundles_enabled
+                report.bundles_mode.as_str()
             ),
         )?;
         for err in &report.errors {
@@ -725,13 +725,20 @@ fn cmd_broker_list(
                 ),
             )?;
         }
-        if report.bundles_enabled {
+        if report.bundles_mode.is_enabled() {
             let roots: Vec<String> = report
                 .bundles_allowed_roots
                 .iter()
                 .map(|r| r.display().to_string())
                 .collect();
-            write_line(out, &format!("bundles-exec\tenabled\t{}", roots.join(",")))?;
+            write_line(
+                out,
+                &format!(
+                    "bundles-exec\t{}\t{}",
+                    report.bundles_mode.as_str(),
+                    roots.join(",")
+                ),
+            )?;
         } else {
             write_line(out, "bundles-exec\tdisabled")?;
         }
@@ -758,7 +765,8 @@ fn read_broker_stdin_secret(raw: bool) -> Result<SecretValue, SealError> {
 }
 
 fn broker_write_delegate_binary(cli: &Cli) -> Option<PathBuf> {
-    let has_explicit_local_key = cli.age_key_file.is_some() || cli.age_key_op_ref.is_some();
+    let has_explicit_local_key =
+        cli.age_key_file.is_some() || cli.age_key_op_ref.is_some() || cli.user_config.is_some();
     should_delegate_write_to_seal_broker(
         Path::new(DEFAULT_BROKER_CONFIG_PATH),
         current_process_is_root(),
@@ -1487,21 +1495,17 @@ fn cmd_run(
     let code = if let Some(target) = args.target
         && !is_positional_bundle_target(target)
     {
-        if !args.only.is_empty() {
-            return Err(SealError::Config {
-                context: "validating `seal run` flags".to_owned(),
-                reason: "--only is only supported for local bundle paths, not host broker profiles"
-                    .to_owned(),
-            });
-        }
         let use_legacy_override = cli.policy != Path::new(DEFAULT_POLICY_PATH)
             || cli.broker != Path::new(DEFAULT_BROKER_PATH);
-        if !use_legacy_override
-            && should_delegate_to_seal_broker(
-                Path::new(DEFAULT_BROKER_CONFIG_PATH),
-                current_process_is_root(),
-            )
-        {
+        let broker_cfg = Path::new(DEFAULT_BROKER_CONFIG_PATH);
+        let is_root = current_process_is_root();
+        let has_seal_broker_cfg = !use_legacy_override
+            && fs::symlink_metadata(broker_cfg)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+
+        if has_seal_broker_cfg && is_root {
+            run_profiles(broker_cfg, target, args.only, args.command)?
+        } else if !use_legacy_override && should_delegate_to_seal_broker(broker_cfg, is_root) {
             let seal_bin = resolve_seal_broker_binary(
                 env::current_exe().ok().as_deref(),
                 Path::new(DEFAULT_BROKER_SEAL_BIN),
@@ -1510,10 +1514,19 @@ fn cmd_run(
                 RunTarget::SealBroker {
                     seal_binary: &seal_bin,
                     profiles_csv: target,
+                    only: args.only,
                 },
                 args.command,
             )?
         } else {
+            if !args.only.is_empty() {
+                return Err(SealError::Config {
+                    context: "validating `seal run` flags".to_owned(),
+                    reason:
+                        "--only is only supported for local bundle paths or seal broker profiles"
+                            .to_owned(),
+                });
+            }
             execute(
                 RunTarget::Broker {
                     policy_path: &cli.policy,

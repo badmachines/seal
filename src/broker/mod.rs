@@ -23,7 +23,6 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use regex::Regex;
 use serde::Serialize;
@@ -44,7 +43,7 @@ use self::policy::{
     ExecPlan, ensure_no_intra_root_symlink, evaluate_command, evaluate_command_intersection,
     find_matching_root, reject_if_in_temp,
 };
-use self::privilege::{BrokerHost, PasswdEntry, RealHost};
+use self::privilege::{BrokerHost, PasswdEntry, RealHost, random_hex_suffix};
 
 /// Default location of the root-owned broker configuration file.
 pub const DEFAULT_BROKER_CONFIG_PATH: &str = "/etc/seal/broker.toml";
@@ -62,7 +61,51 @@ pub const SUDOERS_SECURE_PATH: &str =
 const DEFAULT_CHILD_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const DEFAULT_CHILD_SHELL: &str = "/bin/sh";
 
-static BROKER_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Effective access mode for `[bundles]` (`seal broker exec` and writes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrokerBundlesMode {
+    /// Repository-bundle `exec` and write operations are disabled.
+    Disabled,
+    /// Repository-bundle `exec` is enabled; brokered writes are disabled.
+    ReadOnly,
+    /// Both repository-bundle `exec` and brokered writes are enabled.
+    ReadWrite,
+}
+
+impl BrokerBundlesMode {
+    /// Converts validated `(enabled, allow_write)` flags into a mode enum.
+    #[must_use]
+    pub const fn from_flags(enabled: bool, allow_write: bool) -> Self {
+        match (enabled, allow_write) {
+            (false, _) => Self::Disabled,
+            (true, false) => Self::ReadOnly,
+            (true, true) => Self::ReadWrite,
+        }
+    }
+
+    /// Returns `true` when `seal broker exec` is enabled.
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    /// Returns `true` when brokered writes (`set`/`unset`/`deliver`) are enabled.
+    #[must_use]
+    pub const fn allows_write(self) -> bool {
+        matches!(self, Self::ReadWrite)
+    }
+
+    /// Returns the kebab-case text label for this mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::ReadOnly => "read-only",
+            Self::ReadWrite => "read-write",
+        }
+    }
+}
 
 /// Summary report produced by `seal broker check` (zero decryption).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -79,8 +122,8 @@ pub struct BrokerCheckReport {
     pub no_new_privs: bool,
     /// Number of declared profiles validated.
     pub profiles_checked: usize,
-    /// Whether `seal broker exec` (`[bundles]`) is enabled.
-    pub bundles_enabled: bool,
+    /// Access mode for `[bundles]` (`disabled`, `read-only`, or `read-write`).
+    pub bundles_mode: BrokerBundlesMode,
     /// Any readiness errors discovered (empty when `ok == true`).
     pub errors: Vec<String>,
 }
@@ -111,8 +154,8 @@ pub struct BrokerListReport {
     pub config_path: PathBuf,
     /// Configured profiles in sorted order.
     pub profiles: Vec<BrokerProfileSummary>,
-    /// Whether repository-bundle `exec` mode is enabled.
-    pub bundles_enabled: bool,
+    /// Access mode for `[bundles]` (`disabled`, `read-only`, or `read-write`).
+    pub bundles_mode: BrokerBundlesMode,
     /// Allowed roots for `seal broker exec`.
     pub bundles_allowed_roots: Vec<PathBuf>,
 }
@@ -222,19 +265,25 @@ impl PreparedBrokerExec {
     }
 }
 
-/// Enforces the belt-and-suspenders `SUDO_USER` `--config` lock: whenever
-/// `SUDO_USER` is present in the environment, only `/etc/seal/broker.toml` is
-/// accepted.
+/// Enforces the belt-and-suspenders sudo/setuid `--config` lock: whenever
+/// `SUDO_USER` or `SUDO_UID` is present in the environment (or the binary was
+/// launched setuid), only `/etc/seal/broker.toml` is accepted.
 ///
 /// # Errors
 ///
-/// Returns [`SealError::BrokerDenied`] if `SUDO_USER` is set and `config_path`
-/// differs from [`DEFAULT_BROKER_CONFIG_PATH`].
+/// Returns [`SealError::BrokerDenied`] if invoked under `sudo`/setuid with a
+/// non-default `config_path` (or if `SUDO_UID` is malformed).
 pub fn enforce_sudo_config_lock(
     config_path: &Path,
     host: &dyn BrokerHost,
 ) -> Result<(), SealError> {
-    if host.sudo_user().is_some() && config_path != Path::new(DEFAULT_BROKER_CONFIG_PATH) {
+    if host.is_setuid() {
+        return Err(SealError::BrokerDenied {
+            reason: "setuid execution of seal broker is forbidden (use sudo)".to_owned(),
+        });
+    }
+    let under_sudo = host.sudo_user().is_some() || host.sudo_uid()?.is_some();
+    if under_sudo && config_path != Path::new(DEFAULT_BROKER_CONFIG_PATH) {
         return Err(SealError::BrokerDenied {
             reason: format!(
                 "overriding --config under sudo is forbidden (must use {DEFAULT_BROKER_CONFIG_PATH})"
@@ -282,7 +331,10 @@ pub fn check_broker_with_host(
         target_user: config.runtime.target_user,
         no_new_privs: config.runtime.no_new_privs,
         profiles_checked: config.profiles.len(),
-        bundles_enabled: config.bundles.enabled,
+        bundles_mode: BrokerBundlesMode::from_flags(
+            config.bundles.enabled,
+            config.bundles.allow_write,
+        ),
         errors,
     })
 }
@@ -444,7 +496,10 @@ pub fn list_broker_with_host(
     Ok(BrokerListReport {
         config_path: config_path.to_path_buf(),
         profiles,
-        bundles_enabled: config.bundles.enabled,
+        bundles_mode: BrokerBundlesMode::from_flags(
+            config.bundles.enabled,
+            config.bundles.allow_write,
+        ),
         bundles_allowed_roots: config.bundles.allowed_roots,
     })
 }
@@ -738,7 +793,7 @@ where
     let mut validated_bundles = Vec::with_capacity(raw_bundles.len());
     let mut seen_canon = BTreeSet::new();
     for raw_bundle in raw_bundles {
-        let canon = validate_exec_bundle_path(
+        let (canon, _matched_root) = validate_exec_bundle_path(
             Path::new(&raw_bundle),
             &config.bundles.allowed_roots,
             &denied_regexes,
@@ -1067,10 +1122,16 @@ pub fn render_broker_toml(options: &BrokerInitOptions, target_home: &Path) -> St
     out.push_str("# [profiles.example]\n");
     out.push_str("# bundle = \"/etc/seal/profiles/example.sops.json\"\n");
     out.push_str("# allowed_commands = [\n");
-    out.push_str("#   { kind = \"exact_binary\", path = \"/usr/bin/just\", forbidden_flags = [\"-f\", \"--justfile\", \"--evaluate\", \"--dump\", \"--shell\"] },\n");
+    out.push_str("#   {\n");
+    out.push_str("#     kind = \"exact_binary\",\n");
+    out.push_str("#     path = \"/usr/bin/just\",\n");
+    out.push_str("#     require_cwd_in_roots = [\"/srv/repos/example\"],\n");
+    out.push_str("#     forbidden_flags = [\"-f\", \"--justfile\", \"-d\", \"--working-directory\", \"-g\", \"--global-justfile\", \"--evaluate\", \"--dump\", \"--shell\", \"--shell-arg\", \"--shell-command\", \"--command\", \"--chooser\", \"--dotenv-command\", \"-E\", \"--dotenv-path\", \"-F\", \"--dotenv-filename\"],\n");
+    out.push_str("#   },\n");
     out.push_str("# ]\n\n");
 
     out.push_str("[bundles]\n");
+    out.push_str("# Keep Tier-0 bundles encrypted to a separate age key not configured here.\n");
     out.push_str("enabled = false\n");
     out.push_str("allow_write = false\n");
     out.push_str("allowed_roots = []\n");
@@ -1087,7 +1148,7 @@ pub fn render_sudoers_rule(target_user: &str, seal_bin: &Path) -> String {
     format!(
         "# Managed by `seal init --mode broker`. Do not edit directly; re-run with --force.\n\
          Defaults!{bin} env_reset, secure_path=\"{SUDOERS_SECURE_PATH}\"\n\
-         {target_user} ALL=(root) NOPASSWD: {bin} broker list, {bin} broker check, {bin} broker run *, {bin} broker exec *, {bin} broker set *, {bin} broker unset *, {bin} broker deliver, {bin} broker deliver --json\n"
+         {target_user} ALL=(root) NOPASSWD: {bin} broker list, {bin} broker list --json, {bin} broker check, {bin} broker check --json, {bin} broker run *, {bin} broker exec *, {bin} broker set *, {bin} broker unset *, {bin} broker deliver, {bin} broker deliver --json\n"
     )
 }
 
@@ -1142,15 +1203,33 @@ fn stage_temp_file(
     mode: u32,
     host: &dyn BrokerHost,
 ) -> Result<StagedTempFile, SealError> {
-    let seq = BROKER_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!("{prefix}-{}-{seq}", std::process::id()));
+    let parent_info = host.lstat_security(parent)?;
+    if parent_info.is_symlink || !parent_info.is_dir {
+        return Err(SealError::BrokerDenied {
+            reason: format!(
+                "staging parent directory {} must be a regular non-symlink directory",
+                parent.display()
+            ),
+        });
+    }
+    if parent_info.uid != host.root_uid() || parent_info.is_group_or_world_writable() {
+        return Err(SealError::BrokerDenied {
+            reason: format!(
+                "staging parent directory {} must be root-owned and not group/world-writable",
+                parent.display()
+            ),
+        });
+    }
+
+    let suffix = random_hex_suffix()?;
+    let tmp_path = parent.join(format!("{prefix}-{suffix}"));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW)
     };
 
     let mut file = opts.open(&tmp_path).map_err(|source| SealError::Io {
@@ -1170,11 +1249,27 @@ fn stage_temp_file(
         context: format!("syncing staged file {}", tmp_path.display()),
         source,
     })?;
+    host.fchown_file(&file, 0, 0)?;
+    set_open_file_mode(&file, mode, &tmp_path)?;
     drop(file);
-
-    host.chown_root(&tmp_path)?;
-    set_unix_mode(&tmp_path, mode)?;
     Ok(staged)
+}
+
+fn set_open_file_mode(file: &fs::File, mode: u32, path: &Path) -> Result<(), SealError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            .map_err(|source| SealError::Io {
+                context: format!("fchmod {:04o} on {}", mode & 0o777, path.display()),
+                source,
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, mode, path);
+        Ok(())
+    }
 }
 
 fn ensure_dir_with_mode(dir: &Path, mode: u32, host: &dyn BrokerHost) -> Result<(), SealError> {
@@ -1188,6 +1283,14 @@ fn ensure_dir_with_mode(dir: &Path, mode: u32, host: &dyn BrokerHost) -> Result<
             return Err(SealError::Io {
                 context: format!("expected directory at {}", dir.display()),
                 source: io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+            });
+        }
+        if info.uid != host.root_uid() || info.is_group_or_world_writable() {
+            return Err(SealError::BrokerDenied {
+                reason: format!(
+                    "directory {} must be root-owned and not group/world-writable",
+                    dir.display()
+                ),
             });
         }
         Ok(())
@@ -1229,19 +1332,30 @@ fn set_unix_mode(path: &Path, mode: u32) -> Result<(), SealError> {
 
 fn verify_safe_sudoers_seal_bin(seal_bin: &Path, host: &dyn BrokerHost) -> Result<(), SealError> {
     verify_absolute_option(seal_bin, "--seal-bin")?;
-    let bin_str = seal_bin.to_string_lossy();
-    if bin_str.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(c, ',' | ':' | '=' | '"' | '\'' | '\\' | '*' | '?')
-    }) {
+    let Some(bin_str) = seal_bin.to_str() else {
+        return Err(SealError::BrokerDenied {
+            reason: "--seal-bin must be valid UTF-8".to_owned(),
+        });
+    };
+    if bin_str.is_empty()
+        || !bin_str.starts_with('/')
+        || seal_bin
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || !bin_str
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '+' | '-'))
+    {
         return Err(SealError::BrokerDenied {
             reason: format!(
-                "--seal-bin {} contains characters unsafe for sudoers",
+                "--seal-bin {} contains characters unsafe for sudoers (allowed: [A-Za-z0-9/._+-], no '..')",
                 seal_bin.display()
             ),
         });
     }
+
+    host.verify_root_ancestors(seal_bin, "--seal-bin")
+        .map_err(|reason| SealError::BrokerDenied { reason })?;
 
     let info = host.lstat_security(seal_bin).map_err(|err| match err {
         SealError::BrokerUnsupportedPlatform => SealError::BrokerUnsupportedPlatform,
@@ -1507,7 +1621,7 @@ fn validate_exec_bundle_path(
     policy: &config::PolicyConfig,
     target_uid: u32,
     host: &dyn BrokerHost,
-) -> Result<PathBuf, SealError> {
+) -> Result<(PathBuf, PathBuf), SealError> {
     let abs_path = if raw_path.is_absolute() {
         raw_path.to_path_buf()
     } else {
@@ -1546,7 +1660,7 @@ fn validate_exec_bundle_path(
         }
     })?;
 
-    ensure_no_intra_root_symlink(&abs_path, &matched_root, host)
+    ensure_no_intra_root_symlink(&abs_path, &matched_root, &canon, host)
         .map_err(|reason| SealError::BrokerDenied { reason })?;
 
     let canon_str = canon.to_string_lossy();
@@ -1580,7 +1694,7 @@ fn validate_exec_bundle_path(
             ),
         });
     }
-    Ok(canon)
+    Ok((canon, matched_root))
 }
 
 fn verify_root_executable(path: &Path, label: &str, host: &dyn BrokerHost) -> Result<(), String> {
@@ -1613,6 +1727,7 @@ fn verify_root_executable(path: &Path, label: &str, host: &dyn BrokerHost) -> Re
     if !info.is_executable() {
         return Err(format!("{label} ({}) is not executable", canon.display()));
     }
+    host.verify_root_ancestors(&canon, label)?;
     Ok(())
 }
 
@@ -1647,6 +1762,7 @@ fn verify_root_secret_file(path: &Path, label: &str, host: &dyn BrokerHost) -> R
             info.mode & 0o777
         ));
     }
+    host.verify_root_ancestors(path, label)?;
     Ok(())
 }
 
@@ -1809,9 +1925,10 @@ where
 {
     let mut env_map: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
 
-    // Preserve only safe non-dangerous ambient environment variables (e.g. TERM,
-    // LANG, LC_*, TZ, COLORTERM); scrub all secret-tool, loader, interpreter,
-    // shell-injection, and sudo variables.
+    // Strict ambient allowlist: preserve ONLY safe terminal/locale display
+    // variables (`TERM`, `COLORTERM`, `LANG`, `TZ`, `NO_COLOR`, `CI`, `LC_*`).
+    // Every other ambient variable (proxies, tool overrides, secret vars, sudo
+    // metadata, etc.) is dropped unconditionally.
     for (raw_key, raw_val) in ambient_env {
         let Some(key) = raw_key.to_str() else {
             continue;
@@ -1819,7 +1936,7 @@ where
         let Some(val) = raw_val.to_str() else {
             continue;
         };
-        if should_scrub_ambient_env(key) {
+        if !should_preserve_ambient_env(key) {
             continue;
         }
         env_map.insert(key.to_owned(), Zeroizing::new(val.to_owned()));
@@ -1866,20 +1983,11 @@ where
     Ok(env_map.into_iter().collect())
 }
 
-fn should_scrub_ambient_env(name: &str) -> bool {
-    if matches!(
+fn should_preserve_ambient_env(name: &str) -> bool {
+    matches!(
         name,
         "TERM" | "COLORTERM" | "LANG" | "TZ" | "NO_COLOR" | "CI"
     ) || name.starts_with("LC_")
-    {
-        return false;
-    }
-    is_dangerous_env_name(name)
-        || matches!(
-            name,
-            "HOME" | "USER" | "LOGNAME" | "SHELL" | "PATH" | "PWD" | "MAIL" | "XAUTHORITY"
-        )
-        || name.starts_with("XDG_")
 }
 
 fn toml_quote(raw: &str) -> String {

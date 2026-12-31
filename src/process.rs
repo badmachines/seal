@@ -21,7 +21,7 @@ const MAX_STDERR_EXCERPT_LINES: usize = 8;
 const MAX_STDERR_EXCERPT_CHARS: usize = 600;
 
 /// Secret token prefixes scrubbed from external tool stderr output.
-const REDACTED_STDERR_PREFIXES: &[&[u8]] = &[b"AGE-SECRET-KEY-", b"AGE-PLUGIN-"];
+const REDACTED_STDERR_PREFIXES: &[&[u8]] = &[b"AGE-SECRET-KEY-", b"AGE-PLUGIN-", b"ops_"];
 
 /// Executes `cmd` with optional secret stdin bytes, zeroizing stdout on error
 /// and zeroizing raw stderr unconditionally after sanitization.
@@ -347,12 +347,14 @@ mod tests {
 
     #[test]
     fn sanitize_stderr_scrubs_age_secret_and_plugin_tokens() {
-        let raw = b"failed: invalid key AGE-SECRET-KEY-1ABCDEF1234567890 in input\nsecond: AGE-PLUGIN-YUBIKEY-1XYZ987";
+        let raw = b"failed: invalid key AGE-SECRET-KEY-1ABCDEF1234567890 in input\nsecond: AGE-PLUGIN-YUBIKEY-1XYZ987\nthird: ops_eyJhbGciOiJTESTTOKEN123";
         let sanitized = sanitize_stderr(raw);
         assert!(!sanitized.contains("AGE-SECRET-KEY-"));
         assert!(!sanitized.contains("ABCDEF1234567890"));
         assert!(!sanitized.contains("AGE-PLUGIN-"));
         assert!(!sanitized.contains("XYZ987"));
+        assert!(!sanitized.contains("ops_"));
+        assert!(!sanitized.contains("TESTTOKEN123"));
         assert!(sanitized.contains("[REDACTED]"));
     }
 

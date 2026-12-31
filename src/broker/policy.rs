@@ -5,7 +5,6 @@
 //! checks, and declarative rule matching — with strict multi-profile
 //! intersection) BEFORE any SOPS bundle is decrypted.
 
-use std::env;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -187,7 +186,7 @@ fn is_env_invocation(
 ) -> Result<bool, SealError> {
     let raw_base = path_basename(Path::new(raw_program)).unwrap_or_default();
     if raw_base == "env" {
-        let resolved = resolve_executable_path(raw_program)?;
+        let resolved = resolve_executable_path(raw_program, host)?;
         let canonical = validate_safe_executable(&resolved, policy, target_uid, host)?;
         if path_basename(&canonical) != Some("env") {
             return Err(denied(format!(
@@ -200,7 +199,7 @@ fn is_env_invocation(
     }
 
     // Catch symlinks or alternate names pointing to `env`.
-    if let Ok(resolved) = resolve_executable_path(raw_program)
+    if let Ok(resolved) = resolve_executable_path(raw_program, host)
         && let Ok(canonical) = fs::canonicalize(&resolved)
         && path_basename(&canonical) == Some("env")
     {
@@ -275,7 +274,7 @@ fn match_rules_for_peeled(
         )));
     }
 
-    let resolved_path = resolve_executable_path(&peeled.raw_program)?;
+    let resolved_path = resolve_executable_path(&peeled.raw_program, host)?;
     let canonical_prog = validate_safe_executable(&resolved_path, policy, target_uid, host)?;
     let canon_base = path_basename(&canonical_prog).unwrap_or_default();
 
@@ -646,7 +645,7 @@ fn match_mise_exec(
                 "invalid mise exec package spec {pkg:?} (expected pinned tool@version without flags)"
             ));
         }
-        if !allowed_packages.is_empty() && !allowed_packages.iter().any(|allowed| allowed == pkg) {
+        if !allowed_packages.iter().any(|allowed| allowed == pkg) {
             return RuleMatch::Rejected(format!("mise package {pkg:?} is not in allowed_packages"));
         }
     }
@@ -726,34 +725,8 @@ fn match_mise_subcommand(
                 roots
             };
 
-            let mut validated_flags = Vec::new();
-            let mut idx = 0_usize;
-            while idx < subargs.len() {
-                let token = subargs[idx].as_str();
-                if token == "--" {
-                    idx += 1;
-                    break;
-                }
-                if token == "-" {
-                    return Err("stdin script execution ('-') is strictly forbidden".to_owned());
-                }
-                if token.starts_with('-') {
-                    if is_forbidden_interpreter_flag(token) {
-                        return Err(format!(
-                            "flag {token:?} is strictly forbidden on mise tool {name:?}"
-                        ));
-                    }
-                    if !allowed_flags.iter().any(|allowed| allowed == token) {
-                        return Err(format!(
-                            "flag {token:?} is not allowlisted for mise tool {name:?}"
-                        ));
-                    }
-                    validated_flags.push(token.to_owned());
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
+            let (validated_flags, idx) =
+                parse_interpreter_flags(subargs, allowed_flags, &format!("mise tool {name:?}"))?;
 
             let Some(raw_script) = subargs.get(idx) else {
                 return Err(format!(
@@ -917,7 +890,8 @@ fn match_uv_run(
         allowed_directories
     };
 
-    let (mut rebuilt, py_idx) = match parse_uv_run_options(&args[1..], effective_dirs, policy) {
+    let (mut rebuilt, py_idx) = match parse_uv_run_options(&args[1..], effective_dirs, policy, host)
+    {
         Ok(parsed) => parsed,
         Err(reason) => return RuleMatch::Rejected(reason),
     };
@@ -1015,9 +989,11 @@ fn parse_uv_run_options(
     args: &[String],
     effective_dirs: &[PathBuf],
     policy: &PolicyConfig,
+    host: &dyn BrokerHost,
 ) -> Result<(Vec<String>, usize), String> {
     let mut rebuilt = vec!["run".to_owned()];
     let mut saw_frozen = false;
+    let mut saw_directory = false;
     let mut idx = 0_usize;
 
     while idx < args.len() {
@@ -1033,17 +1009,20 @@ fn parse_uv_run_options(
             let Some(raw_dir) = args.get(idx + 1) else {
                 return Err("uv run --directory requires a path".to_owned());
             };
-            let canon_dir = validate_allowed_directory(Path::new(raw_dir), effective_dirs, policy)?;
+            let canon_dir =
+                validate_allowed_directory(Path::new(raw_dir), effective_dirs, policy, host)?;
+            saw_directory = true;
             rebuilt.push("--directory".to_owned());
             rebuilt.push(canon_dir.to_string_lossy().into_owned());
             idx += 2;
         } else if let Some(raw_dir) = token.strip_prefix("--directory=") {
-            let canon_dir = validate_allowed_directory(Path::new(raw_dir), effective_dirs, policy)?;
+            let canon_dir =
+                validate_allowed_directory(Path::new(raw_dir), effective_dirs, policy, host)?;
+            saw_directory = true;
             rebuilt.push("--directory".to_owned());
             rebuilt.push(canon_dir.to_string_lossy().into_owned());
             idx += 1;
         } else if token == "--" {
-            rebuilt.push("--".to_owned());
             idx += 1;
             break;
         } else if token.starts_with('-') {
@@ -1056,6 +1035,21 @@ fn parse_uv_run_options(
     if !saw_frozen {
         return Err("`uv run` requires `--frozen`".to_owned());
     }
+
+    // When `--directory` was omitted, validate `host.current_dir()` against
+    // `effective_dirs` and inject `--directory <canon_cwd>` explicitly so `uv`
+    // can never load an untrusted `pyproject.toml`/`.venv` from an attacker CWD.
+    if !saw_directory {
+        let cwd = host
+            .current_dir()
+            .map_err(|err| format!("could not resolve working directory for `uv run`: {err}"))?;
+        let canon_cwd = validate_allowed_directory(&cwd, effective_dirs, policy, host)?;
+        rebuilt.push("--directory".to_owned());
+        rebuilt.push(canon_cwd.to_string_lossy().into_owned());
+    }
+    if idx > 0 && args.get(idx - 1).is_some_and(|tok| tok == "--") {
+        rebuilt.push("--".to_owned());
+    }
     Ok((rebuilt, idx))
 }
 
@@ -1065,15 +1059,17 @@ fn validate_args_constraints(
     allowed_arg_prefixes: &[String],
     forbidden_flags: &[String],
 ) -> Result<(), String> {
+    let has_allowlist = allowed_args.is_some() || !allowed_arg_prefixes.is_empty();
     let mut after_double_dash = false;
     for arg in args {
         if !after_double_dash && arg == "--" {
             after_double_dash = true;
-            if let Some(exact_list) = allowed_args
-                && !exact_list.iter().any(|a| a == "--")
-                && !allowed_arg_prefixes.iter().any(|p| "--".starts_with(p))
-            {
-                return Err("argument \"--\" is not in allowed_args".to_owned());
+            if has_allowlist {
+                let ok_exact = allowed_args.is_some_and(|list| list.iter().any(|a| a == "--"));
+                let ok_prefix = allowed_arg_prefixes.iter().any(|p| "--".starts_with(p));
+                if !ok_exact && !ok_prefix {
+                    return Err("argument \"--\" is not in allowed_args".to_owned());
+                }
             }
             continue;
         }
@@ -1081,7 +1077,6 @@ fn validate_args_constraints(
             return Err(format!("flag {arg:?} is forbidden by broker policy"));
         }
 
-        let has_allowlist = allowed_args.is_some() || !allowed_arg_prefixes.is_empty();
         if has_allowlist {
             let ok_exact = allowed_args.is_some_and(|list| list.iter().any(|a| a == arg));
             let ok_prefix = allowed_arg_prefixes
@@ -1119,16 +1114,13 @@ fn matches_forbidden_flag(arg: &str, forbidden_flags: &[String]) -> bool {
     false
 }
 
-fn resolve_executable_path(raw_program: &str) -> Result<PathBuf, SealError> {
+fn resolve_executable_path(raw_program: &str, host: &dyn BrokerHost) -> Result<PathBuf, SealError> {
     let candidate = Path::new(raw_program);
     if raw_program.contains('/') {
         if candidate.is_absolute() {
             return Ok(candidate.to_path_buf());
         }
-        let cwd = env::current_dir().map_err(|source| SealError::Io {
-            context: "resolving relative command path".to_owned(),
-            source,
-        })?;
+        let cwd = host.current_dir()?;
         return Ok(cwd.join(candidate));
     }
 
@@ -1193,14 +1185,28 @@ fn validate_safe_executable(
             canonical.display()
         )));
     }
-    if let Some(parent) = canonical.parent()
-        && let Ok(parent_info) = host.lstat_security(parent)
-        && (parent_info.mode & 0o002) != 0
-    {
-        return Err(denied(format!(
-            "executable parent directory {} must not be world-writable",
+    let parent = canonical.parent().ok_or_else(|| {
+        denied(format!(
+            "executable {} has no parent directory",
+            canonical.display()
+        ))
+    })?;
+    let parent_info = host.lstat_security(parent).map_err(|err| {
+        denied(format!(
+            "cannot inspect executable parent directory {}: {err}",
             parent.display()
+        ))
+    })?;
+    if parent_info.is_group_or_world_writable() {
+        return Err(denied(format!(
+            "executable parent directory {} must not be group- or world-writable (mode {:04o})",
+            parent.display(),
+            parent_info.mode & 0o777
         )));
+    }
+    if info.uid == host.root_uid() {
+        host.verify_root_ancestors(&canonical, "executable")
+            .map_err(denied)?;
     }
     Ok(canonical)
 }
@@ -1209,8 +1215,16 @@ fn validate_allowed_directory(
     raw_dir: &Path,
     allowed_dirs: &[PathBuf],
     policy: &PolicyConfig,
+    host: &dyn BrokerHost,
 ) -> Result<PathBuf, String> {
-    let canonical = fs::canonicalize(raw_dir)
+    let abs_dir = if raw_dir.is_absolute() {
+        raw_dir.to_path_buf()
+    } else {
+        host.current_dir()
+            .map_err(|err| format!("cannot resolve working directory: {err}"))?
+            .join(raw_dir)
+    };
+    let canonical = fs::canonicalize(&abs_dir)
         .map_err(|err| format!("cannot resolve directory {}: {err}", raw_dir.display()))?;
     if !canonical.is_dir() {
         return Err(format!("{} is not a directory", canonical.display()));
@@ -1221,12 +1235,13 @@ fn validate_allowed_directory(
             canonical.display()
         ));
     }
-    if !path_in_any_root(&canonical, allowed_dirs, true) {
-        return Err(format!(
+    let matched_root = find_matching_root(&canonical, allowed_dirs, true).ok_or_else(|| {
+        format!(
             "directory {} is outside allowlisted roots",
             canonical.display()
-        ));
-    }
+        )
+    })?;
+    ensure_no_intra_root_symlink(&abs_dir, &matched_root, &canonical, host)?;
     Ok(canonical)
 }
 
@@ -1288,8 +1303,8 @@ fn validate_repo_script_path(
     })?;
 
     // Walk every component beneath the canonical root on the caller's path to
-    // ensure no intermediate directory symlink inside the repo was traversed.
-    ensure_no_intra_root_symlink(&abs_script, &matched_root, host)?;
+    // ensure no intermediate directory symlink or `..` traversal occurred.
+    ensure_no_intra_root_symlink(&abs_script, &matched_root, &canonical_script, host)?;
 
     let rel_str = canonical_script
         .strip_prefix(&matched_root)
@@ -1348,14 +1363,27 @@ fn validate_repo_script_path(
     Ok(canonical_script)
 }
 
-/// Ensures no path component beneath `canon_root` in `abs_path` is a symlink.
+/// Ensures no path component beneath `canon_root` in `abs_path` is a symlink
+/// or `..` traversal, and verifies the walked path equals `expected_canon`.
 pub(crate) fn ensure_no_intra_root_symlink(
     abs_path: &Path,
     canon_root: &Path,
+    expected_canon: &Path,
     host: &dyn BrokerHost,
 ) -> Result<(), String> {
-    let normalized = normalize_lexical(abs_path);
-    let ancestors: Vec<&Path> = normalized.ancestors().collect();
+    // Reject any `..` component in the raw input before lexical normalization
+    // so `link/../target` can never hide a symlink traversal.
+    if abs_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "path {} contains disallowed parent traversal ('..')",
+            abs_path.display()
+        ));
+    }
+
+    let ancestors: Vec<&Path> = abs_path.ancestors().collect();
     let mut matched_prefix: Option<&Path> = None;
 
     for ancestor in ancestors.into_iter().rev() {
@@ -1377,7 +1405,7 @@ pub(crate) fn ensure_no_intra_root_symlink(
         ));
     };
 
-    let rel = normalized.strip_prefix(prefix).map_err(|err| {
+    let rel = abs_path.strip_prefix(prefix).map_err(|err| {
         format!(
             "path {} escaped root {} ({err})",
             abs_path.display(),
@@ -1405,6 +1433,14 @@ pub(crate) fn ensure_no_intra_root_symlink(
                 ));
             }
         }
+    }
+    if cursor != expected_canon {
+        return Err(format!(
+            "path {} resolved inconsistently ({} != {})",
+            abs_path.display(),
+            cursor.display(),
+            expected_canon.display()
+        ));
     }
     Ok(())
 }
@@ -1453,20 +1489,6 @@ fn is_in_temp_prefix(canonical: &Path, policy: &PolicyConfig) -> bool {
         }
     }
     false
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 fn denied(reason: impl Into<String>) -> SealError {

@@ -24,6 +24,8 @@ pub enum RunTarget<'a> {
         seal_binary: &'a Path,
         /// Comma-separated broker profile names.
         profiles_csv: &'a str,
+        /// Optional allowlist of keys to pass via `--only`.
+        only: &'a [SecretName],
     },
     /// Delegate decryption and privilege separation to the legacy host root broker.
     Broker {
@@ -55,10 +57,12 @@ impl fmt::Debug for RunTarget<'_> {
             Self::SealBroker {
                 seal_binary,
                 profiles_csv,
+                only,
             } => f
                 .debug_struct("SealBroker")
                 .field("seal_binary", seal_binary)
                 .field("profiles_csv", profiles_csv)
+                .field("only", only)
                 .finish(),
             Self::Broker {
                 policy_path,
@@ -95,7 +99,8 @@ pub fn execute(target: RunTarget<'_>, command: &[String]) -> Result<i32, SealErr
         RunTarget::SealBroker {
             seal_binary,
             profiles_csv,
-        } => run_via_seal_broker(seal_binary, profiles_csv, command),
+            only,
+        } => run_via_seal_broker(seal_binary, profiles_csv, only, command),
         RunTarget::Broker {
             policy_path,
             broker_path,
@@ -246,7 +251,7 @@ where
     cmd
 }
 
-/// Delegates secret injection to `sudo -n <seal_binary> broker run <PROFILES> -- <CMD...>`.
+/// Delegates secret injection to `sudo -n <seal_binary> broker run <PROFILES> [--only K1,K2] -- <CMD...>`.
 ///
 /// Reserved environment prefixes (`SOPS_*`, `AGE_*`, `INFISICAL_*`, `SEAL_*`,
 /// `OP_*`) are defensively removed before invoking `sudo`.
@@ -257,6 +262,7 @@ where
 pub fn run_via_seal_broker(
     seal_binary: &Path,
     profiles_csv: &str,
+    only: &[SecretName],
     command: &[String],
 ) -> Result<i32, SealError> {
     if command.is_empty() {
@@ -264,13 +270,14 @@ pub fn run_via_seal_broker(
     }
     let _syntax_ok = parse_profile_list(profiles_csv)?;
 
-    let cmd = build_seal_broker_command(seal_binary, profiles_csv, command, env::vars_os());
+    let cmd = build_seal_broker_command(seal_binary, profiles_csv, only, command, env::vars_os());
     exec_or_spawn(cmd, "/usr/bin/sudo")
 }
 
 fn build_seal_broker_command<I>(
     seal_binary: &Path,
     profiles_csv: &str,
+    only: &[SecretName],
     command: &[String],
     ambient_vars: I,
 ) -> Command
@@ -288,9 +295,16 @@ where
         .arg(seal_binary)
         .arg("broker")
         .arg("run")
-        .arg(profiles_csv)
-        .arg("--")
-        .args(command);
+        .arg(profiles_csv);
+    if !only.is_empty() {
+        let joined = only
+            .iter()
+            .map(SecretName::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        cmd.arg("--only").arg(joined);
+    }
+    cmd.arg("--").args(command);
     cmd
 }
 
@@ -487,9 +501,11 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
 
+        let only = [crate::model::SecretName::parse("API_KEY").unwrap()];
         let cmd = build_seal_broker_command(
             Path::new("/usr/local/bin/seal"),
             "prod,deploy",
+            &only,
             &["/usr/bin/just".to_owned(), "apply".to_owned()],
             ambient,
         );
@@ -504,6 +520,8 @@ mod tests {
                 OsStr::new("broker"),
                 OsStr::new("run"),
                 OsStr::new("prod,deploy"),
+                OsStr::new("--only"),
+                OsStr::new("API_KEY"),
                 OsStr::new("--"),
                 OsStr::new("/usr/bin/just"),
                 OsStr::new("apply"),

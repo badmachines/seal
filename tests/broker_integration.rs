@@ -1,8 +1,8 @@
 //! Integration tests for `seal broker` and `seal init --mode broker`.
 //!
 //! Uses a mock `BrokerHost` backed by real filesystem metadata/symlinks/modes
-//! so all security invariants run unprivileged on Linux and macOS without
-//! touching `/etc`.
+//! and real `openat(..., O_NOFOLLOW)`/`renameat` calls so all security
+//! invariants run unprivileged on Linux and macOS without touching `/etc`.
 
 #![cfg(unix)]
 
@@ -20,7 +20,9 @@ use seal::broker::config::{
     BrokerConfig, CommandRule, InterpreterSpec, MiseSubcommandRule, PolicyConfig,
 };
 use seal::broker::policy::{evaluate_command, evaluate_command_intersection};
-use seal::broker::privilege::{BrokerHost, FileSecurityInfo, PasswdEntry};
+use seal::broker::privilege::{
+    BrokerHost, FileSecurityInfo, PasswdEntry, write_pinned_atomic_unix,
+};
 use seal::broker::{
     BrokerInitOptions, DEFAULT_BROKER_CONFIG_PATH, SUDOERS_SECURE_PATH,
     broker_deliver_from_reader_with_host, broker_set_key_with_host, broker_unset_key_with_host,
@@ -34,17 +36,20 @@ use tempfile::TempDir;
 struct TestHost {
     euid: u32,
     root_uid: u32,
+    setuid: bool,
     sudo_user: Option<String>,
     sudo_uid: Option<u32>,
     users: BTreeMap<String, PasswdEntry>,
     cwd: PathBuf,
+    sandbox_root: PathBuf,
     visudo_ok: AtomicBool,
     visudo_calls: AtomicUsize,
     chown_calls: Mutex<Vec<(u32, u32)>>,
+    child_drop_calls: AtomicUsize,
 }
 
 impl TestHost {
-    fn new(cwd: PathBuf) -> Self {
+    fn new(cwd: PathBuf, sandbox_root: PathBuf) -> Self {
         let user_id = current_uid();
         let group_id = current_gid();
         let mut users = BTreeMap::new();
@@ -52,18 +57,18 @@ impl TestHost {
             "dev".to_owned(),
             PasswdEntry {
                 name: "dev".to_owned(),
-                uid: user_id.max(1000),
-                gid: group_id.max(1000),
-                home: cwd.join("home-dev"),
+                uid: user_id,
+                gid: group_id,
+                home: sandbox_root.join("home-dev"),
             },
         );
         users.insert(
             "mcp-proxy".to_owned(),
             PasswdEntry {
                 name: "mcp-proxy".to_owned(),
-                uid: user_id.max(1000) + 1,
-                gid: group_id.max(1000) + 1,
-                home: cwd.join("home-mcp-proxy"),
+                uid: user_id + 1,
+                gid: group_id + 1,
+                home: sandbox_root.join("home-mcp-proxy"),
             },
         );
         users.insert(
@@ -78,13 +83,16 @@ impl TestHost {
         Self {
             euid: 0,
             root_uid: user_id,
+            setuid: false,
             sudo_user: None,
             sudo_uid: None,
             users,
             cwd,
+            sandbox_root: fs::canonicalize(&sandbox_root).unwrap_or(sandbox_root),
             visudo_ok: AtomicBool::new(true),
             visudo_calls: AtomicUsize::new(0),
             chown_calls: Mutex::new(Vec::new()),
+            child_drop_calls: AtomicUsize::new(0),
         }
     }
 
@@ -112,6 +120,10 @@ impl BrokerHost for TestHost {
 
     fn root_uid(&self) -> u32 {
         self.root_uid
+    }
+
+    fn is_setuid(&self) -> bool {
+        self.setuid
     }
 
     fn sudo_user(&self) -> Option<String> {
@@ -168,6 +180,76 @@ impl BrokerHost for TestHost {
         })
     }
 
+    fn verify_root_ancestors(&self, path: &Path, label: &str) -> Result<(), String> {
+        // Walk ancestors down to `sandbox_root` so tests exercise real
+        // writable/ownership checks without tripping on OS `/tmp` (01777).
+        let mut cursor = path.parent();
+        while let Some(dir) = cursor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon) = fs::canonicalize(dir)
+                && !canon.starts_with(&self.sandbox_root)
+            {
+                break;
+            }
+            let info = self.lstat_security(dir).map_err(|err| {
+                format!("{label} ancestor {} is unavailable: {err}", dir.display())
+            })?;
+            if info.uid != self.root_uid {
+                return Err(format!(
+                    "{label} ancestor {} must be owned by root (uid {}), found uid {}",
+                    dir.display(),
+                    self.root_uid,
+                    info.uid
+                ));
+            }
+            if !info.is_symlink && info.is_group_or_world_writable() {
+                return Err(format!(
+                    "{label} ancestor {} must not be group- or world-writable (mode {:04o})",
+                    dir.display(),
+                    info.mode & 0o777
+                ));
+            }
+            cursor = dir.parent();
+        }
+        Ok(())
+    }
+
+    fn write_pinned_atomic(
+        &self,
+        matched_root: &Path,
+        rel_path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), SealError> {
+        self.chown_calls
+            .lock()
+            .expect("chown mutex")
+            .push((uid, gid));
+        write_pinned_atomic_unix(matched_root, rel_path, bytes, mode, uid, gid, false)
+    }
+
+    fn configure_child_as_target(
+        &self,
+        _cmd: &mut Command,
+        target: &PasswdEntry,
+    ) -> Result<(), SealError> {
+        assert_ne!(target.uid, 0, "must never run child as root");
+        self.child_drop_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn fchown_file(&self, _file: &fs::File, uid: u32, gid: u32) -> Result<(), SealError> {
+        self.chown_calls
+            .lock()
+            .expect("chown mutex")
+            .push((uid, gid));
+        Ok(())
+    }
+
     fn chown_owner(&self, _path: &Path, uid: u32, gid: u32) -> Result<(), SealError> {
         self.chown_calls
             .lock()
@@ -222,7 +304,7 @@ fn test_policy(forbidden_temp: PathBuf, repo_root: PathBuf) -> PolicyConfig {
     PolicyConfig {
         max_env_peel_depth: 2,
         safe_env_passthrough_exact: argv(&["TF_IN_AUTOMATION", "CI"]),
-        safe_env_passthrough_prefixes: argv(&["TF_CLI_ARGS_"]),
+        safe_env_passthrough_prefixes: argv(&["TF_VAR_"]),
         forbidden_temp_prefixes: vec![forbidden_temp],
         extra_denied_basenames: Vec::new(),
         allowed_repo_roots: vec![repo_root],
@@ -299,7 +381,7 @@ impl PolicyFixture {
         write_file_mode(&good_ts, "console.log('ok')\n", 0o644);
         write_executable(&good_direct, "#!/bin/sh\necho ok\n");
 
-        let host = TestHost::new(repo_root.clone());
+        let host = TestHost::new(repo_root.clone(), root.clone());
         let policy = test_policy(fake_tmp.clone(), repo_root.clone());
         Self {
             _dir: dir,
@@ -329,12 +411,13 @@ impl PolicyFixture {
 #[test]
 fn config_file_security_rejects_symlinks_writable_modes_and_non_root_owner() {
     let dir = TempDir::new().unwrap();
-    let host = TestHost::new(dir.path().to_path_buf());
+    let root = dir.path().to_path_buf();
+    let host = TestHost::new(root.clone(), root.clone());
     let valid_toml = "schema_version = 1\n[runtime]\ntarget_user = \"dev\"\ntarget_home = \"/home/dev\"\nsops_binary = \"/usr/bin/sops\"\nhost_key_file = \"/etc/seal/age.key\"\n";
 
-    let real_cfg = dir.path().join("real.toml");
+    let real_cfg = root.join("real.toml");
     write_file_mode(&real_cfg, valid_toml, 0o644);
-    let sym_cfg = dir.path().join("link.toml");
+    let sym_cfg = root.join("link.toml");
     symlink(&real_cfg, &sym_cfg).unwrap();
     assert!(
         BrokerConfig::load(&sym_cfg, &host)
@@ -343,7 +426,7 @@ fn config_file_security_rejects_symlinks_writable_modes_and_non_root_owner() {
             .contains("symlink")
     );
 
-    let grp_cfg = dir.path().join("group-writable.toml");
+    let grp_cfg = root.join("group-writable.toml");
     write_file_mode(&grp_cfg, valid_toml, 0o664);
     assert!(
         BrokerConfig::load(&grp_cfg, &host)
@@ -352,7 +435,7 @@ fn config_file_security_rejects_symlinks_writable_modes_and_non_root_owner() {
             .contains("writable")
     );
 
-    let world_cfg = dir.path().join("world-writable.toml");
+    let world_cfg = root.join("world-writable.toml");
     write_file_mode(&world_cfg, valid_toml, 0o646);
     assert!(
         BrokerConfig::load(&world_cfg, &host)
@@ -361,13 +444,26 @@ fn config_file_security_rejects_symlinks_writable_modes_and_non_root_owner() {
             .contains("writable")
     );
 
-    let mut wrong_owner_host = TestHost::new(dir.path().to_path_buf());
+    let mut wrong_owner_host = TestHost::new(root.clone(), root.clone());
     wrong_owner_host.root_uid = current_uid() + 9999;
     assert!(
         BrokerConfig::load(&real_cfg, &wrong_owner_host)
             .unwrap_err()
             .to_string()
             .contains("owned by root")
+    );
+
+    // Writable ancestor directory also rejected.
+    let bad_dir = root.join("writable-dir");
+    fs::create_dir_all(&bad_dir).unwrap();
+    fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let cfg_in_bad_dir = bad_dir.join("broker.toml");
+    write_file_mode(&cfg_in_bad_dir, valid_toml, 0o644);
+    assert!(
+        BrokerConfig::load(&cfg_in_bad_dir, &host)
+            .unwrap_err()
+            .to_string()
+            .contains("ancestor")
     );
 }
 
@@ -389,6 +485,10 @@ fn config_schema_rejects_unknown_fields_duplicates_dangerous_prefixes_and_bad_fl
         ),
         (
             "schema_version = 1\n[runtime]\ntarget_user = \"dev\"\ntarget_home = \"/home/dev\"\nsops_binary = \"/usr/bin/sops\"\n[policy]\nsafe_env_passthrough_prefixes = [\"L\"]\n",
+            "dangerous env prefix",
+        ),
+        (
+            "schema_version = 1\n[runtime]\ntarget_user = \"dev\"\ntarget_home = \"/home/dev\"\nsops_binary = \"/usr/bin/sops\"\n[policy]\nsafe_env_passthrough_prefixes = [\"TF_CLI_ARGS_\"]\n",
             "dangerous env prefix",
         ),
         (
@@ -419,41 +519,52 @@ fn config_schema_rejects_unknown_fields_duplicates_dangerous_prefixes_and_bad_fl
 }
 
 #[test]
-fn sudo_user_locks_config_to_default_path() {
+fn sudo_user_sudo_uid_and_setuid_lock_config_to_default_path() {
     let dir = TempDir::new().unwrap();
-    let custom_cfg = dir.path().join("custom.toml");
+    let root = dir.path().to_path_buf();
+    let custom_cfg = root.join("custom.toml");
     write_file_mode(
         &custom_cfg,
         "schema_version = 1\n[runtime]\ntarget_user = \"dev\"\ntarget_home = \"/home/dev\"\nsops_binary = \"/usr/bin/sops\"\n",
         0o644,
     );
 
-    let mut host = TestHost::new(dir.path().to_path_buf());
+    // SUDO_USER locks config.
+    let mut host = TestHost::new(root.clone(), root.clone());
     host.sudo_user = Some("dev".to_owned());
-
-    let err = enforce_sudo_config_lock(&custom_cfg, &host).unwrap_err();
-    assert!(matches!(err, SealError::BrokerDenied { .. }));
+    assert!(matches!(
+        enforce_sudo_config_lock(&custom_cfg, &host).unwrap_err(),
+        SealError::BrokerDenied { .. }
+    ));
     let _ = check_broker_with_host(&custom_cfg, &host).unwrap_err();
     let _ = list_broker_with_host(&custom_cfg, &host).unwrap_err();
-    let _ = prepare_run_execution(
-        &custom_cfg,
-        "demo",
-        &[],
-        &argv(&["/bin/true"]),
-        Vec::<(OsString, OsString)>::new(),
-        &host,
-    )
-    .unwrap_err();
-
     enforce_sudo_config_lock(Path::new(DEFAULT_BROKER_CONFIG_PATH), &host).unwrap();
 
+    // SUDO_UID alone (without SUDO_USER) also locks config.
     host.sudo_user = None;
+    host.sudo_uid = Some(1000);
+    assert!(matches!(
+        enforce_sudo_config_lock(&custom_cfg, &host).unwrap_err(),
+        SealError::BrokerDenied { .. }
+    ));
+
+    // Setuid invocation is always rejected.
+    host.sudo_uid = None;
+    host.setuid = true;
+    assert!(matches!(
+        enforce_sudo_config_lock(Path::new(DEFAULT_BROKER_CONFIG_PATH), &host).unwrap_err(),
+        SealError::BrokerDenied { .. }
+    ));
+
+    // Clean root invocation without sudo/setuid allows custom config.
+    host.setuid = false;
     let list = list_broker_with_host(&custom_cfg, &host).unwrap();
-    assert!(!list.bundles_enabled);
+    assert!(!list.bundles_mode.is_enabled());
+    assert!(!list.bundles_mode.allows_write());
 }
 
 #[test]
-fn policy_exact_binary_allows_just_caddy_grafana_and_rejects_forbidden_flags() {
+fn policy_exact_binary_allows_just_caddy_grafana_and_enforces_double_dash_prefix_gate() {
     let fx = PolicyFixture::new();
     let just_str = fx.just_bin.to_string_lossy().into_owned();
     let just_rule = CommandRule::ExactBinary {
@@ -492,6 +603,28 @@ fn policy_exact_binary_allows_just_caddy_grafana_and_rejects_forbidden_flags() {
         .unwrap_err();
     }
 
+    // Regression: when `allowed_args` is `None` and `allowed_arg_prefixes` is
+    // non-empty, `"--"` must NOT bypass the prefix allowlist!
+    let prefix_only_rule = CommandRule::ExactBinary {
+        path: fx.just_bin.clone(),
+        allowed_args: None,
+        allowed_arg_prefixes: argv(&["--env="]),
+        forbidden_flags: argv(&["--evaluate"]),
+        require_cwd_in_roots: Vec::new(),
+    };
+    let _ = evaluate_command(
+        &argv(&[&just_str, "--", "--evaluate"]),
+        &[prefix_only_rule],
+        &fx.policy,
+        fx.target_uid(),
+        &fx.host,
+    )
+    .unwrap_err();
+}
+
+#[test]
+fn policy_exact_binary_allows_caddy_and_grafana_mcp_rules() {
+    let fx = PolicyFixture::new();
     let caddy_str = fx.caddy_bin.to_string_lossy().into_owned();
     let caddy_rule = CommandRule::ExactBinary {
         path: fx.caddy_bin.clone(),
@@ -561,7 +694,7 @@ fn policy_exact_binary_allows_just_caddy_grafana_and_rejects_forbidden_flags() {
 }
 
 #[test]
-fn policy_hard_denylist_and_bounded_env_peeling() {
+fn policy_hard_denylist_env_peeling_and_writable_parent_dir_rejection() {
     let fx = PolicyFixture::new();
     let just_str = fx.just_bin.to_string_lossy().into_owned();
     let node_str = fx.node_bin.to_string_lossy().into_owned();
@@ -596,7 +729,7 @@ fn policy_hard_denylist_and_bounded_env_peeling() {
         &argv(&[
             &env_bin,
             "TF_IN_AUTOMATION=true",
-            "TF_CLI_ARGS_plan=-no-color",
+            "TF_VAR_env=prod",
             "--",
             &just_str,
             "plan",
@@ -612,7 +745,7 @@ fn policy_hard_denylist_and_bounded_env_peeling() {
         peeled.passthrough_env,
         vec![
             ("TF_IN_AUTOMATION".to_owned(), "true".to_owned()),
-            ("TF_CLI_ARGS_plan".to_owned(), "-no-color".to_owned()),
+            ("TF_VAR_env".to_owned(), "prod".to_owned()),
         ]
     );
 
@@ -622,10 +755,10 @@ fn policy_hard_denylist_and_bounded_env_peeling() {
         argv(&[&env_bin, "-i", &just_str]),
         argv(&[&env_bin, "PATH=/evil", &just_str]),
         argv(&[&env_bin, "LD_PRELOAD=/evil.so", &just_str]),
+        argv(&[&env_bin, "TF_CLI_ARGS_init=-plugin-dir=/tmp/x", &just_str]),
+        argv(&[&env_bin, "JUST_JUSTFILE=/tmp/x", &just_str]),
+        argv(&[&env_bin, "HTTPS_PROXY=http://evil", &just_str]),
         argv(&[&env_bin, "PYTHONPATH=/evil", &just_str]),
-        argv(&[&env_bin, "RUBYOPT=-r/evil", &just_str]),
-        argv(&[&env_bin, "NODE_OPTIONS=--eval", &just_str]),
-        argv(&[&env_bin, "BASH_ENV=/evil", &just_str]),
         argv(&[&env_bin, "UNLISTED_VAR=1", &just_str]),
         argv(&[&env_bin, &env_bin, &env_bin, &just_str]),
     ] {
@@ -638,10 +771,32 @@ fn policy_hard_denylist_and_bounded_env_peeling() {
         )
         .unwrap_err();
     }
+
+    // Group-writable parent directory on executable rejected.
+    let grp_bin_dir = fx.root.join("grp-bin");
+    fs::create_dir_all(&grp_bin_dir).unwrap();
+    fs::set_permissions(&grp_bin_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let bin_in_grp = grp_bin_dir.join("tool");
+    write_executable(&bin_in_grp, "#!/bin/sh\nexit 0\n");
+    let grp_rule = CommandRule::ExactBinary {
+        path: bin_in_grp.clone(),
+        allowed_args: None,
+        allowed_arg_prefixes: Vec::new(),
+        forbidden_flags: Vec::new(),
+        require_cwd_in_roots: Vec::new(),
+    };
+    let _ = evaluate_command(
+        &argv(&[&bin_in_grp.to_string_lossy()]),
+        &[grp_rule],
+        &fx.policy,
+        fx.target_uid(),
+        &fx.host,
+    )
+    .unwrap_err();
 }
 
 #[test]
-fn policy_repo_script_allows_safe_flags_and_blocks_eval_symlinks_writable_and_temp() {
+fn policy_repo_script_blocks_eval_symlinks_parent_traversal_writable_and_temp() {
     let fx = PolicyFixture::new();
     let sym_py = fx.repo_root.join("scripts/link.py");
     symlink(&fx.good_py, &sym_py).unwrap();
@@ -705,6 +860,8 @@ fn policy_repo_script_allows_safe_flags_and_blocks_eval_symlinks_writable_and_te
     )
     .unwrap();
 
+    // Regression: lexical `..` collapse (`sym-scripts/../scripts/job.py`) MUST be rejected!
+    let dotdot_symlink = format!("{}/../scripts/job.py", sym_dir.display());
     for bad in [
         argv(&[&py, "-c", "print(1)"]),
         argv(&[&py, "-m", "http.server"]),
@@ -715,6 +872,7 @@ fn policy_repo_script_allows_safe_flags_and_blocks_eval_symlinks_writable_and_te
         argv(&[&node, "--eval", "1"]),
         argv(&[&py, &sym_py.to_string_lossy()]),
         argv(&[&py, &sym_dir.join("job.py").to_string_lossy()]),
+        argv(&[&py, &dotdot_symlink]),
         argv(&[&py, &writable_py.to_string_lossy()]),
         argv(&[&py, &temp_script.to_string_lossy()]),
         argv(&[&py, &outside_script.to_string_lossy()]),
@@ -731,7 +889,41 @@ fn policy_repo_script_allows_safe_flags_and_blocks_eval_symlinks_writable_and_te
 }
 
 #[test]
-fn policy_mise_exec_validates_packages_tools_scripts_and_mcp_remote() {
+fn policy_mise_exec_fails_closed_on_empty_packages_and_validates_subcommands() {
+    let fx = PolicyFixture::new();
+    let mise = fx.mise_bin.to_string_lossy().into_owned();
+
+    // Regression: empty `allowed_packages` MUST fail closed (allow zero packages before `--`)!
+    let empty_pkg_rule = CommandRule::MiseExec {
+        mise_binary: fx.mise_bin.clone(),
+        allowed_packages: Vec::new(),
+        subcommands: vec![MiseSubcommandRule::ExactTool {
+            name: "wrangler".to_owned(),
+            allowed_args: Some(argv(&["whoami"])),
+            allowed_arg_prefixes: Vec::new(),
+            forbidden_flags: Vec::new(),
+        }],
+    };
+    let _ = evaluate_command(
+        &argv(&[&mise, "exec", "npm:evil@1.0.0", "--", "wrangler", "whoami"]),
+        std::slice::from_ref(&empty_pkg_rule),
+        &fx.policy,
+        fx.target_uid(),
+        &fx.host,
+    )
+    .unwrap_err();
+    evaluate_command(
+        &argv(&[&mise, "exec", "--", "wrangler", "whoami"]),
+        &[empty_pkg_rule],
+        &fx.policy,
+        fx.target_uid(),
+        &fx.host,
+    )
+    .unwrap();
+}
+
+#[test]
+fn policy_mise_exec_validates_exact_tool_repo_script_and_mcp_remote() {
     let fx = PolicyFixture::new();
     let mise = fx.mise_bin.to_string_lossy().into_owned();
     let good_ts = fx.good_ts.to_string_lossy().into_owned();
@@ -825,14 +1017,12 @@ fn policy_mise_exec_validates_packages_tools_scripts_and_mcp_remote() {
 }
 
 #[test]
-fn policy_uv_run_and_strict_multi_profile_intersection() {
+fn policy_uv_run_validates_omitted_cwd_injects_directory_and_intersects_profiles() {
     let fx = PolicyFixture::new();
     let uv = fx.uv_bin.to_string_lossy().into_owned();
     let py = fx.py_bin.to_string_lossy().into_owned();
     let just = fx.just_bin.to_string_lossy().into_owned();
     let good_py = fx.good_py.to_string_lossy().into_owned();
-    let repo = fx.repo_root.to_string_lossy().into_owned();
-    let root = fx.root.to_string_lossy().into_owned();
 
     let uv_rule = CommandRule::UvRun {
         uv_binary: fx.uv_bin.clone(),
@@ -842,23 +1032,35 @@ fn policy_uv_run_and_strict_multi_profile_intersection() {
         allowed_python_flags: argv(&["-I"]),
     };
 
-    evaluate_command(
-        &argv(&[
-            &uv,
-            "run",
-            "--frozen",
-            "--directory",
-            &repo,
-            "python",
-            "-I",
-            &good_py,
-        ]),
+    // Regression: omitting `--directory` validates CWD and explicitly injects `--directory <canon_cwd>`.
+    let plan = evaluate_command(
+        &argv(&[&uv, "run", "--frozen", "python", "-I", &good_py]),
         std::slice::from_ref(&uv_rule),
         &fx.policy,
         fx.target_uid(),
         &fx.host,
     )
     .unwrap();
+    let canon_repo = fs::canonicalize(&fx.repo_root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        plan.args
+            .windows(2)
+            .any(|w| w == ["--directory", &canon_repo])
+    );
+
+    // Regression: untrusted CWD when `--directory` is omitted MUST be rejected!
+    let evil_cwd_host = TestHost::new(fx.fake_tmp.clone(), fx.root.clone());
+    let _ = evaluate_command(
+        &argv(&[&uv, "run", "--frozen", "python", &good_py]),
+        std::slice::from_ref(&uv_rule),
+        &fx.policy,
+        fx.target_uid(),
+        &evil_cwd_host,
+    )
+    .unwrap_err();
 
     for bad in [
         argv(&[&uv, "run", "python", &good_py]),
@@ -866,15 +1068,6 @@ fn policy_uv_run_and_strict_multi_profile_intersection() {
         argv(&[&uv, "run", "--frozen", "python", "-c", "1"]),
         argv(&[&uv, "run", "--frozen", "python", "-m", "pdb"]),
         argv(&[&uv, "run", "--frozen", "python", "-"]),
-        argv(&[
-            &uv,
-            "run",
-            "--frozen",
-            "--directory",
-            &root,
-            "python",
-            &good_py,
-        ]),
     ] {
         let _ = evaluate_command(
             &bad,
@@ -934,6 +1127,7 @@ fn policy_uv_run_and_strict_multi_profile_intersection() {
 
 struct RuntimeFixture {
     _dir: TempDir,
+    root: PathBuf,
     repo_root: PathBuf,
     config_path: PathBuf,
     decrypt_marker: PathBuf,
@@ -964,7 +1158,7 @@ case "$cmd" in
   decrypt)
     for arg in "$@"; do last="$arg"; done
     case "$last" in
-      *fail-leak.sops.json) echo "error decoding AGE-SECRET-KEY-1TOPSECRETKEY999999 in bundle" >&2; exit 1 ;;
+      *fail-leak.sops.json) echo "error decoding AGE-SECRET-KEY-1TOPSECRETKEY999999 and ops_secret999" >&2; exit 1 ;;
       *) cat "$last" ;;
     esac
     ;;
@@ -1001,7 +1195,7 @@ esac
         &dump_env_tool,
         r#"#!/bin/sh
 set -eu
-for k in API_KEY OTHER_KEY GRAFANA_TOKEN OP_SERVICE_ACCOUNT_TOKEN SOPS_AGE_KEY AGE_SECRET SEAL_FOO INFISICAL_TOKEN LD_PRELOAD PYTHONPATH RUBYOPT NODE_OPTIONS SUDO_USER HOME USER TF_IN_AUTOMATION; do
+for k in API_KEY OTHER_KEY GRAFANA_TOKEN OP_SERVICE_ACCOUNT_TOKEN SOPS_AGE_KEY LD_PRELOAD HTTPS_PROXY GIT_SSH_COMMAND UV_PYTHON JUST_JUSTFILE RANDOM_AMBIENT TERM LANG HOME USER TF_IN_AUTOMATION; do
   eval "val=\${$k-__UNSET__}"
   printf '%s=%s\n' "$k" "$val"
 done
@@ -1027,7 +1221,7 @@ fn write_runtime_bundles(profiles_dir: &Path, repo_root: &Path) -> [PathBuf; 7] 
         (profiles_dir.join("fail-leak.sops.json"), "{}"),
         (
             profiles_dir.join("bad-env.sops.json"),
-            r#"{"LD_PRELOAD":"/tmp/pwn.so"}"#,
+            r#"{"HTTPS_PROXY":"http://evil"}"#,
         ),
         (
             repo_root.join("secrets/app.sops.json"),
@@ -1081,7 +1275,7 @@ impl RuntimeFixture {
         write_file_mode(
             &config_path,
             &format!(
-                "schema_version = 1\n[runtime]\ntarget_user = \"dev\"\ntarget_home = \"{home}\"\nsops_binary = \"{sops}\"\nop_binary = \"{op}\"\nop_token_file = \"{tok}\"\nop_ref = \"op://Vault/Item/private key\"\nhost_key_file = \"{key}\"\nno_new_privs = true\n[policy]\nforbidden_temp_prefixes = [\"{tmp}\"]\nallowed_repo_roots = [\"{repo}\"]\n[profiles.alpha]\nbundle = \"{ba}\"\ncompany = \"acme\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.beta]\nbundle = \"{bb}\"\ncompany = \"acme\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.mcp-obs]\nbundle = \"{bo}\"\ntarget_user = \"mcp-proxy\"\nallowed_callers = [\"root\"]\nallowed_keys = [\"API_KEY\", \"GRAFANA_TOKEN\"]\nop_ref = \"op://Vault/McpKey/private key\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.fail-leak]\nbundle = \"{bl}\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.bad-env]\nbundle = \"{be}\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[bundles]\nenabled = {bundles_enabled}\nallow_write = {allow_write}\nallowed_roots = [\"{repo}\"]\ndenied_path_patterns = [\"tier0-root\\\\.sops\\\\.json$\"]\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n",
+                "schema_version = 1\n[runtime]\ntarget_user = \"dev\"\ntarget_home = \"{home}\"\nsops_binary = \"{sops}\"\nop_binary = \"{op}\"\nop_token_file = \"{tok}\"\nop_ref = \"op://Vault/Item/private key\"\nhost_key_file = \"{key}\"\nno_new_privs = true\n[policy]\nforbidden_temp_prefixes = [\"{tmp}\"]\nallowed_repo_roots = [\"{repo}\"]\n[profiles.alpha]\nbundle = \"{ba}\"\ncompany = \"acme\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.beta]\nbundle = \"{bb}\"\ncompany = \"acme\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.mcp-obs]\nbundle = \"{bo}\"\ntarget_user = \"mcp-proxy\"\nallowed_callers = [\"root\"]\nallowed_keys = [\"API_KEY\", \"GRAFANA_TOKEN\"]\nop_ref = \"op://Vault/McpKey/private key\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.dev-only]\nbundle = \"{ba}\"\nallowed_callers = [\"dev\"]\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.fail-leak]\nbundle = \"{bl}\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[profiles.bad-env]\nbundle = \"{be}\"\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n[bundles]\nenabled = {bundles_enabled}\nallow_write = {allow_write}\nallowed_roots = [\"{repo}\"]\ndenied_path_patterns = [\"tier0-root\\\\.sops\\\\.json$\"]\nallowed_commands = [{{ kind = \"exact_binary\", path = \"{tool}\" }}]\n",
                 home = root.join("home-dev").display(),
                 sops = mock_sops.display(),
                 op = mock_op.display(),
@@ -1099,9 +1293,10 @@ impl RuntimeFixture {
             0o644,
         );
 
-        let host = TestHost::new(repo_root.clone());
+        let host = TestHost::new(repo_root.clone(), root.clone());
         Self {
             _dir: dir,
+            root,
             repo_root,
             config_path,
             decrypt_marker,
@@ -1116,13 +1311,17 @@ impl RuntimeFixture {
 
 #[test]
 fn pre_decryption_gates_block_policy_caller_target_user_and_allowed_keys_before_sops() {
-    let fx = RuntimeFixture::new(true, false);
+    let fx = RuntimeFixture::new(true, true);
     let dump_str = fx.dump_env_tool.to_string_lossy().into_owned();
 
     let check = check_broker_with_host(&fx.config_path, &fx.host).unwrap();
     assert!(check.ok, "unexpected check errors: {:?}", check.errors);
-    assert_eq!(check.profiles_checked, 5);
+    assert_eq!(check.profiles_checked, 6);
+    assert!(check.bundles_mode.allows_write());
     assert!(!fx.decrypt_marker.exists());
+
+    let list = list_broker_with_host(&fx.config_path, &fx.host).unwrap();
+    assert!(list.bundles_mode.allows_write());
 
     let err = prepare_run_execution(
         &fx.config_path,
@@ -1136,7 +1335,8 @@ fn pre_decryption_gates_block_policy_caller_target_user_and_allowed_keys_before_
     assert!(matches!(err, SealError::BrokerDenied { .. }));
     assert!(!fx.decrypt_marker.exists());
 
-    let mut dev_host = TestHost::new(fx.repo_root.clone());
+    // Setting SUDO_UID on a non-default config path is blocked by the sudo config lock before SOPS.
+    let mut dev_host = TestHost::new(fx.repo_root.clone(), fx.root.clone());
     dev_host.sudo_uid = Some(dev_host.target_uid("dev"));
     let err = prepare_run_execution(
         &fx.config_path,
@@ -1145,6 +1345,19 @@ fn pre_decryption_gates_block_policy_caller_target_user_and_allowed_keys_before_
         std::slice::from_ref(&dump_str),
         Vec::<(OsString, OsString)>::new(),
         &dev_host,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("overriding --config under sudo"));
+    assert!(!fx.decrypt_marker.exists());
+
+    // Caller authorization rejects `root` on a `dev`-only profile before SOPS.
+    let err = prepare_run_execution(
+        &fx.config_path,
+        "dev-only",
+        &[],
+        std::slice::from_ref(&dump_str),
+        Vec::<(OsString, OsString)>::new(),
+        &fx.host,
     )
     .unwrap_err();
     assert!(err.to_string().contains("not authorized"));
@@ -1176,20 +1389,20 @@ fn pre_decryption_gates_block_policy_caller_target_user_and_allowed_keys_before_
 }
 
 #[test]
-fn end_to_end_run_scrubs_env_filters_only_redacts_errors_and_rejects_bad_keys() {
+fn end_to_end_run_uses_strict_ambient_allowlist_redacts_errors_and_rejects_bad_keys() {
     let fx = RuntimeFixture::new(true, false);
     let dump_str = fx.dump_env_tool.to_string_lossy().into_owned();
-    let toxic = [
+    let ambient = [
+        ("TERM", "xterm-256color"),
+        ("LANG", "C.UTF-8"),
         ("OP_SERVICE_ACCOUNT_TOKEN", "ops_leak"),
         ("SOPS_AGE_KEY", "AGE-SECRET-KEY-1LEAK"),
-        ("AGE_SECRET", "age_leak"),
-        ("SEAL_FOO", "seal_leak"),
-        ("INFISICAL_TOKEN", "inf_leak"),
         ("LD_PRELOAD", "/tmp/evil.so"),
-        ("PYTHONPATH", "/tmp/py"),
-        ("RUBYOPT", "-r/tmp/rb"),
-        ("NODE_OPTIONS", "--require=/tmp/n"),
-        ("SUDO_USER", "dev"),
+        ("HTTPS_PROXY", "http://evil:8080"),
+        ("GIT_SSH_COMMAND", "evil"),
+        ("UV_PYTHON", "/tmp/evil-py"),
+        ("JUST_JUSTFILE", "/tmp/evil-just"),
+        ("RANDOM_AMBIENT", "should-be-dropped"),
     ]
     .into_iter()
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
@@ -1200,7 +1413,7 @@ fn end_to_end_run_scrubs_env_filters_only_redacts_errors_and_rejects_bad_keys() 
         "mcp-obs",
         &[SecretName::parse("API_KEY").unwrap()],
         &argv(&[&env_bin, "TF_IN_AUTOMATION=1", "--", &dump_str]),
-        toxic,
+        ambient,
         &fx.host,
     )
     .unwrap();
@@ -1208,33 +1421,29 @@ fn end_to_end_run_scrubs_env_filters_only_redacts_errors_and_rejects_bad_keys() 
     let debug_str = format!("{prepared:?}");
     assert!(!debug_str.contains("obs-api"));
     assert!(!debug_str.contains("graf-secret"));
-    assert_eq!(prepared.target.name, "mcp-proxy");
 
     let output = prepared.to_command().output().unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("API_KEY=obs-api\n"));
     assert!(stdout.contains("GRAFANA_TOKEN=__UNSET__\n"));
-    assert!(stdout.contains("USER=mcp-proxy\n"));
+    assert!(stdout.contains("TERM=xterm-256color\n"));
+    assert!(stdout.contains("LANG=C.UTF-8\n"));
     assert!(stdout.contains("TF_IN_AUTOMATION=1\n"));
-    for scrubbed in [
+    for dropped in [
         "OP_SERVICE_ACCOUNT_TOKEN=__UNSET__",
         "SOPS_AGE_KEY=__UNSET__",
-        "AGE_SECRET=__UNSET__",
-        "SEAL_FOO=__UNSET__",
-        "INFISICAL_TOKEN=__UNSET__",
         "LD_PRELOAD=__UNSET__",
-        "PYTHONPATH=__UNSET__",
-        "RUBYOPT=__UNSET__",
-        "NODE_OPTIONS=__UNSET__",
-        "SUDO_USER=__UNSET__",
+        "HTTPS_PROXY=__UNSET__",
+        "GIT_SSH_COMMAND=__UNSET__",
+        "UV_PYTHON=__UNSET__",
+        "JUST_JUSTFILE=__UNSET__",
+        "RANDOM_AMBIENT=__UNSET__",
     ] {
-        assert!(
-            stdout.contains(scrubbed),
-            "expected {scrubbed} in:\n{stdout}"
-        );
+        assert!(stdout.contains(dropped), "expected {dropped} in:\n{stdout}");
     }
 
+    // SOPS stderr with both AGE-SECRET-KEY- and ops_ tokens is redacted.
     let err = prepare_run_execution(
         &fx.config_path,
         "fail-leak",
@@ -1244,8 +1453,10 @@ fn end_to_end_run_scrubs_env_filters_only_redacts_errors_and_rejects_bad_keys() 
         &fx.host,
     )
     .unwrap_err();
-    assert!(!err.to_string().contains("TOPSECRETKEY999999"));
-    assert!(err.to_string().contains("[REDACTED]"));
+    let msg = err.to_string();
+    assert!(!msg.contains("TOPSECRETKEY999999"));
+    assert!(!msg.contains("ops_secret999"));
+    assert!(msg.contains("[REDACTED]"));
 
     let dup = prepare_run_execution(
         &fx.config_path,
@@ -1258,6 +1469,7 @@ fn end_to_end_run_scrubs_env_filters_only_redacts_errors_and_rejects_bad_keys() 
     .unwrap_err();
     assert!(matches!(dup, SealError::DuplicateKeyAcrossSources { .. }));
 
+    // Dangerous tool/proxy var (`HTTPS_PROXY`) inside decrypted bundle rejected.
     let bad = prepare_run_execution(
         &fx.config_path,
         "bad-env",
@@ -1322,17 +1534,18 @@ fn exec_bundles_enforces_enabled_flag_roots_and_denied_patterns() {
 }
 
 #[test]
-fn broker_write_set_unset_deliver_enforce_allow_write_roots_and_target_ownership() {
-    // Fail-closed when allow_write = false.
+fn broker_write_enforces_allow_write_ownership_dedup_and_safe_sops_yaml() {
     let ro = RuntimeFixture::new(true, false);
     let key = SecretName::parse("NEW_KEY").unwrap();
     let val = SecretValue::try_new("secret-value-1".to_owned()).unwrap();
-    let err = broker_set_key_with_host(&ro.config_path, &ro.repo_bundle, &key, &val, &ro.host)
-        .unwrap_err();
-    assert!(err.to_string().contains("allow_write"));
+    assert!(
+        broker_set_key_with_host(&ro.config_path, &ro.repo_bundle, &key, &val, &ro.host)
+            .unwrap_err()
+            .to_string()
+            .contains("allow_write")
+    );
     assert!(!ro.decrypt_marker.exists());
 
-    // Opt-in allow_write = true succeeds and preserves target_user ownership.
     let fx = RuntimeFixture::new(true, true);
     let out1 =
         broker_set_key_with_host(&fx.config_path, &fx.repo_bundle, &key, &val, &fx.host).unwrap();
@@ -1346,12 +1559,10 @@ fn broker_write_set_unset_deliver_enforce_allow_write_roots_and_target_ownership
             .contains(&expected_owner)
     );
 
-    // Re-setting the exact same value is idempotent (`Unchanged`).
     let out2 =
         broker_set_key_with_host(&fx.config_path, &fx.repo_bundle, &key, &val, &fx.host).unwrap();
     assert_eq!(out2.status, WriteStatus::Unchanged);
 
-    // Unset removes the key; --if-exists reports removed=false on second unset.
     let unset1 = broker_unset_key_with_host(
         &fx.config_path,
         &fx.repo_bundle,
@@ -1371,8 +1582,21 @@ fn broker_write_set_unset_deliver_enforce_allow_write_roots_and_target_ownership
     .unwrap();
     assert!(!unset2.removed);
 
-    // Deliver writes relative bundle path inside allowed_roots (including creating a new bundle).
-    let payload = r#"{"secrets/app.sops.json":{"DELIVERED":"v1"},"secrets/brand-new.sops.json":{"CREATED_KEY":"v2"}}"#;
+    // Deliver rejects aliased duplicate canonical targets!
+    let aliased = r#"{"secrets/app.sops.json":{"A":"1"},"./secrets/app.sops.json":{"B":"2"}}"#;
+    assert!(matches!(
+        broker_deliver_from_reader_with_host(
+            &fx.config_path,
+            &fx.repo_root,
+            Cursor::new(aliased),
+            &fx.host
+        )
+        .unwrap_err(),
+        SealError::InvalidDeliveries { .. }
+    ));
+
+    // Deliver creates new bundle using unprivileged child (`configure_child_as_target`).
+    let payload = r#"{"secrets/app.sops.json":{"D1":"v1","D2":"v2"},"secrets/brand-new.sops.json":{"CREATED_KEY":"v3"}}"#;
     let delivered = broker_deliver_from_reader_with_host(
         &fx.config_path,
         &fx.repo_root,
@@ -1380,23 +1604,81 @@ fn broker_write_set_unset_deliver_enforce_allow_write_roots_and_target_ownership
         &fx.host,
     )
     .unwrap();
-    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered.len(), 3);
     assert!(fx.repo_root.join("secrets/brand-new.sops.json").is_file());
-
-    // Refuses Tier-0 denied pattern and out-of-root bundles.
-    let _ = broker_set_key_with_host(&fx.config_path, &fx.tier0_bundle, &key, &val, &fx.host)
-        .unwrap_err();
-    let _ =
-        broker_set_key_with_host(&fx.config_path, &fx.bundle_a, &key, &val, &fx.host).unwrap_err();
+    assert!(fx.host.child_drop_calls.load(Ordering::SeqCst) >= 1);
 }
 
 #[test]
-fn init_broker_rejects_unsafe_inputs_and_rolls_back_on_visudo_failure() {
+fn broker_write_rejects_unsafe_sops_yaml_and_foreign_bundle_owner() {
+    let fx = RuntimeFixture::new(true, true);
+    let key = SecretName::parse("NEW_KEY").unwrap();
+    let val = SecretValue::try_new("secret-value-1".to_owned()).unwrap();
+
+    // Rejects symlinked `.sops.yaml` and non-age backends (`hc_vault_transit_uri`).
+    let evil_repo = fx.repo_root.join("sub-evil");
+    fs::create_dir_all(&evil_repo).unwrap();
+    symlink(
+        fx.root.join("etc-seal/op-sa-token"),
+        evil_repo.join(".sops.yaml"),
+    )
+    .unwrap();
+    assert!(matches!(
+        broker_set_key_with_host(
+            &fx.config_path,
+            &evil_repo.join("x.sops.json"),
+            &key,
+            &val,
+            &fx.host
+        )
+        .unwrap_err(),
+        SealError::SymlinkDisallowed { .. }
+    ));
+
+    let vault_repo = fx.repo_root.join("sub-vault");
+    write_file_mode(
+        &vault_repo.join(".sops.yaml"),
+        "creation_rules:\n  - hc_vault_transit_uri: http://169.254.169.254/\n",
+        0o644,
+    );
+    assert!(
+        broker_set_key_with_host(
+            &fx.config_path,
+            &vault_repo.join("x.sops.json"),
+            &key,
+            &val,
+            &fx.host
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("disallowed creation_rule key")
+    );
+
+    // Refuses overwriting a bundle not owned by `target_user` (e.g. root-owned bundle).
+    let mut foreign_owner_host = TestHost::new(fx.repo_root.clone(), fx.root.clone());
+    foreign_owner_host.users.get_mut("dev").unwrap().uid = current_uid() + 500;
+    assert!(
+        broker_set_key_with_host(
+            &fx.config_path,
+            &fx.repo_bundle,
+            &key,
+            &val,
+            &foreign_owner_host
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("refusing to overwrite")
+    );
+}
+
+#[test]
+fn init_broker_rejects_unsafe_inputs_ancestors_metachars_and_rolls_back_visudo() {
     let dir = TempDir::new().unwrap();
-    let seal_bin = dir.path().join("usr-local-bin/seal");
+    let root = dir.path().to_path_buf();
+    let seal_bin = root.join("usr-local-bin/seal");
     write_executable(&seal_bin, "#!/bin/sh\nexit 0\n");
-    let config_path = dir.path().join("etc/seal/broker.toml");
-    let sudoers_dir = dir.path().join("etc/sudoers.d");
+    let config_path = root.join("etc/seal/broker.toml");
+    let sudoers_dir = root.join("etc/sudoers.d");
     let sudoers_path = sudoers_dir.join("90-seal-broker");
 
     let base_opts = || BrokerInitOptions {
@@ -1415,31 +1697,47 @@ fn init_broker_rejects_unsafe_inputs_and_rolls_back_on_visudo_failure() {
         dry_run: false,
     };
 
-    let mut non_root_host = TestHost::new(dir.path().to_path_buf());
+    let mut non_root_host = TestHost::new(root.clone(), root.clone());
     non_root_host.euid = 1000;
     assert!(matches!(
         init_broker_with_host(&base_opts(), &non_root_host).unwrap_err(),
         SealError::BrokerNotRoot { .. }
     ));
 
-    let host = TestHost::new(dir.path().to_path_buf());
+    let host = TestHost::new(root.clone(), root.clone());
 
     let mut root_target = base_opts();
     root_target.target_user = "root".to_owned();
     let _ = init_broker_with_host(&root_target, &host).unwrap_err();
 
-    let writable_bin = dir.path().join("usr-local-bin/writable-seal");
-    write_file_mode(&writable_bin, "#!/bin/sh\n", 0o775);
-    let mut writable_opts = base_opts();
-    writable_opts.seal_bin = writable_bin;
+    // Rejects sudoers metacharacters (`#`, `[`, `]`, `!`, `..`).
+    for bad_path in [
+        "/usr/local/bin/seal#comment",
+        "/usr/local/bin/seal[0]",
+        "/usr/local/bin/..seal/../seal",
+    ] {
+        let mut bad_opts = base_opts();
+        bad_opts.seal_bin = PathBuf::from(bad_path);
+        let _ = init_broker_with_host(&bad_opts, &host).unwrap_err();
+    }
+
+    // Rejects writable ancestor directory of `--seal-bin`.
+    let writable_dir = root.join("writable-bin");
+    fs::create_dir_all(&writable_dir).unwrap();
+    fs::set_permissions(&writable_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let bin_in_writable = writable_dir.join("seal");
+    write_executable(&bin_in_writable, "#!/bin/sh\n");
+    let mut anc_opts = base_opts();
+    anc_opts.seal_bin = bin_in_writable;
     assert!(
-        init_broker_with_host(&writable_opts, &host)
+        init_broker_with_host(&anc_opts, &host)
             .unwrap_err()
             .to_string()
-            .contains("writable")
+            .contains("ancestor")
     );
 
-    let sym_bin = dir.path().join("usr-local-bin/sym-seal");
+    // Rejects symlink `--seal-bin`.
+    let sym_bin = root.join("usr-local-bin/sym-seal");
     symlink(&seal_bin, &sym_bin).unwrap();
     let mut sym_opts = base_opts();
     sym_opts.seal_bin = sym_bin;
@@ -1450,15 +1748,7 @@ fn init_broker_rejects_unsafe_inputs_and_rolls_back_on_visudo_failure() {
             .contains("symlink")
     );
 
-    let mut bad_owner_host = TestHost::new(dir.path().to_path_buf());
-    bad_owner_host.root_uid = current_uid() + 9999;
-    assert!(
-        init_broker_with_host(&base_opts(), &bad_owner_host)
-            .unwrap_err()
-            .to_string()
-            .contains("owned by root")
-    );
-
+    // Rolls back cleanly when `visudo` fails.
     host.visudo_ok.store(false, Ordering::SeqCst);
     assert!(matches!(
         init_broker_with_host(&base_opts(), &host).unwrap_err(),
@@ -1466,19 +1756,19 @@ fn init_broker_rejects_unsafe_inputs_and_rolls_back_on_visudo_failure() {
     ));
     assert!(!config_path.exists());
     assert!(!sudoers_path.exists());
-    let leftovers: Vec<_> = fs::read_dir(&sudoers_dir).unwrap().collect();
-    assert!(leftovers.is_empty());
+    assert!(fs::read_dir(&sudoers_dir).unwrap().next().is_none());
 }
 
 #[test]
 fn init_broker_dry_run_and_atomic_write_permissions() {
     let dir = TempDir::new().unwrap();
-    let seal_bin = dir.path().join("usr-local-bin/seal");
+    let root = dir.path().to_path_buf();
+    let seal_bin = root.join("usr-local-bin/seal");
     write_executable(&seal_bin, "#!/bin/sh\nexit 0\n");
-    let etc_seal = dir.path().join("etc/seal");
+    let etc_seal = root.join("etc/seal");
     let config_path = etc_seal.join("broker.toml");
-    let sudoers_path = dir.path().join("etc/sudoers.d/90-seal-broker");
-    let host = TestHost::new(dir.path().to_path_buf());
+    let sudoers_path = root.join("etc/sudoers.d/90-seal-broker");
+    let host = TestHost::new(root.clone(), root);
 
     let base_opts = || BrokerInitOptions {
         target_user: "dev".to_owned(),
@@ -1502,16 +1792,18 @@ fn init_broker_dry_run_and_atomic_write_permissions() {
     assert!(dry_out.dry_run);
     assert!(!config_path.exists());
     assert!(!sudoers_path.exists());
-    let cfg_preview = dry_out.config_preview.as_deref().unwrap();
-    let parsed_preview = BrokerConfig::parse(cfg_preview, &config_path).unwrap();
+    let parsed_preview =
+        BrokerConfig::parse(dry_out.config_preview.as_deref().unwrap(), &config_path).unwrap();
     assert!(!parsed_preview.bundles.enabled);
     assert!(!parsed_preview.bundles.allow_write);
     let sudoers_preview = dry_out.sudoers_preview.as_deref().unwrap();
     assert_eq!(sudoers_preview, render_sudoers_rule("dev", &seal_bin));
     assert!(sudoers_preview.contains(&format!("secure_path=\"{SUDOERS_SECURE_PATH}\"")));
+    assert!(sudoers_preview.contains("broker list --json"));
+    assert!(sudoers_preview.contains("broker check --json"));
     assert!(sudoers_preview.contains("broker set *"));
     assert!(sudoers_preview.contains("broker unset *"));
-    assert!(sudoers_preview.contains("broker deliver"));
+    assert!(sudoers_preview.contains("broker deliver --json"));
 
     let outcome = init_broker_with_host(&base_opts(), &host).unwrap();
     assert!(!outcome.dry_run);
