@@ -66,6 +66,9 @@ seal --age-key-op-ref "op://Platform/sops-age-key/private key" run --bundle secr
 
 # Generate shell completions (bash, zsh, fish, powershell)
 seal completions zsh
+
+# Print the embedded Agent Skill (SKILL.md) to stdout
+seal --skill
 ```
 
 All commands accept `--json` for machine-readable output.
@@ -109,19 +112,28 @@ curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | 
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.4.0 SEAL_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.5.0 SEAL_INSTALL_DIR=/usr/local/bin sh
 ```
 
 ### 2. Via `mise` (recommended for pinned team & CI setups)
 
 ```sh
-mise use -g github:badmachines/seal@0.4.0
+mise use -g github:badmachines/seal@0.5.0
 ```
 
 ### 3. Via `cargo`
 
 ```sh
-cargo install --git https://github.com/badmachines/seal.git --tag v0.4.0 --locked
+cargo install --git https://github.com/badmachines/seal.git --tag v0.5.0 --locked
+```
+
+### Agent Skill (`SKILL.md`)
+
+`seal` embeds its own Agent Skill ([SKILL.md](SKILL.md)) and ships it in release archives. Print or install it directly from the binary:
+
+```sh
+seal --skill
+mkdir -p ~/.agents/skills/seal && seal --skill > ~/.agents/skills/seal/SKILL.md
 ```
 
 ## Development

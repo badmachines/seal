@@ -31,8 +31,19 @@ impl From<InitModeArg> for UserConfigMode {
 
 /// Agent-safe CLI for SOPS + age secrets, 1Password sealing, and scoped runtime injection.
 #[derive(Debug, Parser)]
-#[command(name = "seal", version, about, long_about = None, propagate_version = true)]
+#[command(
+    name = "seal",
+    version,
+    about,
+    long_about = None,
+    propagate_version = true,
+    arg_required_else_help = true
+)]
 pub struct Cli {
+    /// Print the embedded Agent Skill (SKILL.md) to stdout and exit.
+    #[arg(long)]
+    pub skill: bool,
+
     /// Emit machine-readable JSON output on stdout.
     #[arg(long, global = true)]
     pub json: bool,
@@ -81,7 +92,7 @@ pub struct Cli {
 
     /// Subcommand to execute.
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 /// Supported `seal` subcommands.

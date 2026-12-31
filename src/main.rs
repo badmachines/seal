@@ -8,7 +8,9 @@ use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{CommandFactory, Parser};
+use clap::error::ErrorKind;
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches};
 use clap_complete::generate;
 use zeroize::Zeroizing;
 
@@ -71,12 +73,67 @@ struct ImportOpCmdArgs<'a> {
     reference: &'a OpReference,
 }
 
+enum Invocation {
+    Skill,
+    Command(Box<Cli>, Commands),
+}
+
+fn parse_cli() -> Invocation {
+    let mut raw_args = env::args_os();
+    if raw_args.next().is_some()
+        && raw_args.next().is_some_and(|arg| arg == "--skill")
+        && raw_args.next().is_none()
+    {
+        return Invocation::Skill;
+    }
+
+    let mut cmd = Cli::command();
+    let matches = cmd.clone().get_matches();
+    let mut cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    };
+    if cli.skill {
+        let has_other_cli_arg = cmd.get_arguments().any(|arg| {
+            let name = arg.get_id().as_str();
+            name != "skill" && matches.value_source(name) == Some(ValueSource::CommandLine)
+        });
+        if has_other_cli_arg || matches.subcommand_name().is_some() {
+            cmd.error(
+                ErrorKind::ArgumentConflict,
+                "the argument '--skill' cannot be used with any other arguments or subcommands",
+            )
+            .exit();
+        }
+        return Invocation::Skill;
+    }
+    let Some(command) = cli.command.take() else {
+        cmd.error(
+            ErrorKind::MissingSubcommand,
+            "a subcommand is required (or pass --skill)",
+        )
+        .exit();
+    };
+    Invocation::Command(Box::new(cli), command)
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let invocation = parse_cli();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
 
-    match dispatch(&cli, &mut stdout, &mut stderr) {
+    let result = match invocation {
+        Invocation::Skill => stdout
+            .write_all(seal::SKILL_MD.as_bytes())
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|source| SealError::Io {
+                context: "writing embedded SKILL.md to stdout".to_owned(),
+                source,
+            }),
+        Invocation::Command(cli, command) => dispatch(&cli, &command, &mut stdout, &mut stderr),
+    };
+
+    match result {
         Ok(code) => code,
         Err(err) => {
             let _ = writeln!(stderr, "seal: {err}");
@@ -87,13 +144,14 @@ fn main() -> ExitCode {
 
 fn dispatch(
     cli: &Cli,
+    command: &Commands,
     out: &mut impl Write,
     err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
     let sops = ProcessSops::new(cli.sops_bin.clone());
     let op = ProcessOp::new(cli.op_bin.clone());
 
-    match &cli.command {
+    match command {
         Commands::Init {
             mode,
             op_ref,

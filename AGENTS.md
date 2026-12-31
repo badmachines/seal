@@ -15,7 +15,8 @@ Standalone Rust (Edition 2024) CLI and library for SOPS + `age` secrets, 1Passwo
 - `src/onepassword.rs` — `OpRunner` trait + `ProcessOp` wrapper around `op read --no-newline` and stdin-only `op item create --format json -` (returning canonical ID-based `op://` refs and scrubbing raw response bytes).
 - `src/ops.rs` — Core sans-IO / mockable operations (`list`, `keys`, `diff`, `set`, `unset`, `import-op`, `deliver`, `rekey`, `verify`, `keygen`, `doctor`, `merge_local_bundles`, `filter_secrets`) with atomic bundle creation.
 - `src/exec.rs` — Scoped execution (`RunTarget`) via host root broker (`sudo -n`) or local in-memory bundle decryption (`CommandExt::exec` on Unix) with optional `--only` key allowlisting, stripping reserved secret-broker variables (`SOPS_*`, `AGE_*`, `INFISICAL_*`, `SEAL_*`, `OP_*`) on both paths.
-- `src/cli.rs` & `src/main.rs` — Private `clap` v4 CLI module inside the binary crate (`libseal` stays CLI-free) and stdout/stderr formatting.
+- `src/cli.rs` & `src/main.rs` — Private `clap` v4 CLI module inside the binary crate (`libseal` stays CLI-free), `seal --skill` embedded skill emitter, and stdout/stderr formatting.
+- `SKILL.md` & `src/lib.rs` (`SKILL_MD`) — Embedded Agent Skill compiled into the binary via `include_str!("../SKILL.md")` and shipped in release archives.
 
 ## Security Invariants
 

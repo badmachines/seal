@@ -3287,3 +3287,140 @@ fn end_to_end_unconfigured_unset_import_rekey_keygen_broker_and_bare_config_path
     );
     assert!(empty_home.path().join("seal.toml").is_file());
 }
+
+#[test]
+fn cli_skill_flag_emits_verbatim_skill_md_without_initializing() {
+    let empty_dir = TempDir::new().unwrap();
+    let empty_str = empty_dir.path().to_str().unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(empty_dir.path())
+        .env_clear()
+        .env("HOME", empty_str)
+        .env("XDG_CONFIG_HOME", empty_str)
+        .env("PATH", "")
+        .arg("--skill")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "expected `seal --skill` to succeed, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "expected empty stderr, got: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let disk_skill = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/SKILL.md")).unwrap();
+    assert_eq!(seal::SKILL_MD, disk_skill);
+    assert_eq!(output.stdout, disk_skill.as_bytes());
+
+    // Validate YAML frontmatter (`name: seal` and `description:`) and conciseness.
+    let text = String::from_utf8(output.stdout).unwrap();
+    let rest = text
+        .strip_prefix("---\n")
+        .expect("SKILL.md must start with YAML frontmatter delimiter");
+    let (frontmatter, body) = rest
+        .split_once("\n---\n")
+        .expect("SKILL.md must have closing YAML frontmatter delimiter");
+    assert!(frontmatter.lines().any(|line| line.trim() == "name: seal"));
+    assert!(
+        frontmatter
+            .lines()
+            .any(|line| line.trim_start().starts_with("description:"))
+    );
+    assert!(!body.trim().is_empty());
+
+    let line_count = text.lines().count();
+    assert!(
+        (80..=170).contains(&line_count),
+        "SKILL.md should stay concise (80..=170 lines), got {line_count}"
+    );
+
+    // Ensure `seal --skill` wrote nothing to the empty directory.
+    assert!(fs::read_dir(empty_dir.path()).unwrap().next().is_none());
+
+    // Ambient SEAL_* environment variables (including empty or invalid
+    // SEAL_AGE_KEY_OP_REF) must not break `seal --skill`.
+    for bad_op_ref in ["", "not-a-ref"] {
+        let with_env = Command::new(env!("CARGO_BIN_EXE_seal"))
+            .current_dir(empty_dir.path())
+            .env_clear()
+            .env("SEAL_REPO", empty_str)
+            .env("SEAL_CONFIG", empty_dir.path().join("config.toml"))
+            .env("SEAL_AGE_KEY_OP_REF", bad_op_ref)
+            .arg("--skill")
+            .output()
+            .unwrap();
+        assert!(
+            with_env.status.success(),
+            "expected `seal --skill` to succeed with SEAL_AGE_KEY_OP_REF={bad_op_ref:?}, stderr: {}",
+            String::from_utf8_lossy(&with_env.stderr)
+        );
+        assert_eq!(with_env.stdout, disk_skill.as_bytes());
+    }
+}
+
+#[test]
+fn cli_no_args_and_skill_exclusivity_and_help_version() {
+    let empty_dir = TempDir::new().unwrap();
+
+    // `seal` with no args exits non-zero with standard clap usage output.
+    let no_args = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(empty_dir.path())
+        .output()
+        .unwrap();
+    assert!(!no_args.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_args.stderr).contains("Usage: seal"),
+        "expected clap usage message, got: {}",
+        String::from_utf8_lossy(&no_args.stderr)
+    );
+
+    // Global flag without subcommand also exits non-zero.
+    let flag_only = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(empty_dir.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!flag_only.status.success());
+
+    // `seal --skill` is exclusive with subcommands and other CLI flags.
+    for rejected in [
+        &["--skill", "check"][..],
+        &["--skill", "keys", "foo"][..],
+        &["--skill", "--json"][..],
+        &["--json", "--skill"][..],
+        &["--skill", "--skill"][..],
+        &["--skill", "--repo", "."][..],
+        &["check", "--skill"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_seal"))
+            .current_dir(empty_dir.path())
+            .args(rejected)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected `seal {}` to be rejected",
+            rejected.join(" ")
+        );
+    }
+
+    // `--help` and `--version` still succeed cleanly.
+    let help = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--skill"));
+
+    let version = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
+}

@@ -72,7 +72,7 @@ jobs:
           stage="seal-${tag}-${{ matrix.target }}"
           mkdir -p "${stage}"
           cp "${bin}" "${stage}/seal"
-          cp LICENSE-MIT LICENSE-APACHE README.md "${stage}/"
+          cp LICENSE-MIT LICENSE-APACHE README.md SKILL.md "${stage}/"
           tar -czf "${stage}.tar.gz" "${stage}"
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
