@@ -669,18 +669,23 @@ fn reject_plugin_age_recipients(csv: &str, path: &Path) -> Result<(), SealError>
         if recipient.is_empty() {
             continue;
         }
-        // Standard X25519 recipients start with `age1` (62 chars, single `1` separator)
-        // and native PQ recipients start with `age1pq1`. Hardware/external plugin
-        // recipients have a second `1` after a plugin name (e.g. `age1yubikey1...`).
+        // Standard X25519 recipients start with `age1` (62 chars, single `1` separator),
+        // native PQ recipients start with `age1pq1`, and native P-256 tagged recipients
+        // (`age-plugin-se --recipient-type=tag`) start with `age1tag1` (67 chars) with
+        // zero external plugin execution. External plugin recipients (e.g. `age1se1...`,
+        // `age1yubikey1...`) invoke plugin binaries and are rejected.
         let is_plain_x25519 =
             recipient.starts_with("age1") && !recipient[4..].contains('1') && recipient.len() == 62;
         let is_plain_pq = recipient.starts_with("age1pq1")
             && recipient.len() > 7
             && !recipient[7..].contains('1');
-        if !is_plain_x25519 && !is_plain_pq {
+        let is_native_tag = recipient.starts_with("age1tag1")
+            && recipient.len() == 67
+            && !recipient[8..].contains('1');
+        if !is_plain_x25519 && !is_plain_pq && !is_native_tag {
             return Err(SealError::BrokerDenied {
                 reason: format!(
-                    "{} declares non-standard or plugin age recipient (plain age1/age1pq1 only)",
+                    "{} declares non-standard or plugin age recipient (plain age1/age1pq1/age1tag1 only)",
                     path.display()
                 ),
             });
@@ -974,4 +979,38 @@ fn run_sops_encrypt_new_as_target(
         .ok_or_else(|| SealError::InvalidUtf8 {
             context: "reading encrypted sops output".to_owned(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_plugin_age_recipients_allows_native_x25519_pq_and_tag_rejects_plugins() {
+        let p = Path::new("/srv/repo/.sops.yaml");
+        let x25519 = format!("age1{}", "q".repeat(58));
+        let pq = format!("age1pq1{}", "p".repeat(64));
+        let tag = format!("age1tag1{}", "z".repeat(59));
+        assert_eq!(x25519.len(), 62);
+        assert_eq!(tag.len(), 67);
+
+        let csv = format!("{x25519}, {pq}, {tag}");
+        reject_plugin_age_recipients(&csv, p).unwrap();
+
+        let se_plugin = format!("age1se1{}", "q".repeat(59));
+        let yubikey_plugin = format!("age1yubikey1{}", "q".repeat(54));
+        let short_tag = format!("age1tag1{}", "z".repeat(58));
+        let nested_tag = format!("age1tag1{}1{}", "z".repeat(30), "z".repeat(28));
+
+        for rejected in [&se_plugin, &yubikey_plugin, &short_tag, &nested_tag] {
+            let err = reject_plugin_age_recipients(rejected, p)
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                err.as_deref()
+                    .is_some_and(|msg| msg.contains("plain age1/age1pq1/age1tag1 only")),
+                "expected rejection for {rejected:?}, got {err:?}"
+            );
+        }
+    }
 }
