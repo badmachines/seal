@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::model::PackageManager;
+
 /// Errors returned by `seal` operations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -144,8 +146,8 @@ pub enum SealError {
         path: PathBuf,
     },
 
-    /// A symlink was encountered inside the repository bundle path.
-    #[error("symlinks are disallowed for bundle paths: {path}")]
+    /// A symlink was encountered where a regular file or non-symlink path is required.
+    #[error("symlinks are disallowed: {path}")]
     SymlinkDisallowed {
         /// Offending symlink path.
         path: PathBuf,
@@ -294,5 +296,54 @@ pub enum SealError {
     ConfigAlreadyExists {
         /// Existing user configuration file path.
         path: PathBuf,
+    },
+
+    /// A release version tag failed strict semver validation.
+    #[error("invalid version tag {tag:?}: {reason}")]
+    InvalidVersionTag {
+        /// Offending version tag.
+        tag: String,
+        /// Validation failure description.
+        reason: String,
+    },
+
+    /// The installed binary is managed by an external package manager.
+    #[error("seal binary at {path} is managed by {manager}; upgrade with: {upgrade_command}")]
+    ManagedInstall {
+        /// Package manager owning the installation.
+        manager: PackageManager,
+        /// Installed executable path.
+        path: PathBuf,
+        /// Exact package-manager upgrade command.
+        upgrade_command: String,
+    },
+
+    /// No prebuilt `seal` release binary is published for this OS/architecture.
+    #[error("unsupported platform {os}/{arch} for prebuilt seal releases")]
+    UnsupportedPlatform {
+        /// Operating system name.
+        os: String,
+        /// CPU architecture name.
+        arch: String,
+    },
+
+    /// Downloaded release archive failed SHA-256 verification.
+    #[error("SHA-256 checksum mismatch for {archive}: expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        /// Archive filename.
+        archive: String,
+        /// Expected SHA-256 hex digest from `SHA256SUMS.txt`.
+        expected: String,
+        /// Computed SHA-256 hex digest of the downloaded file.
+        actual: String,
+    },
+
+    /// A self-update step failed verification or release resolution.
+    #[error("{context}: {reason}")]
+    UpdateFailed {
+        /// Human-readable operation context.
+        context: String,
+        /// Failure details.
+        reason: String,
     },
 }

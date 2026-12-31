@@ -56,13 +56,19 @@ seal keygen --op-vault Platform --op-title sops-age-key
 # Check local tools (sops, age, op), active age key source, `.sops.yaml`, `.seal.toml`, and broker policy
 seal check
 
-# Execute a command with scoped secrets (delegates to host root broker or decrypts local bundle)
+# Execute a command with scoped secrets (positional bundle, multi-bundle, or host root broker profile)
+seal run secrets/profiles/app.sops.json -- ./script.sh
+seal run secrets/profiles/app.sops.json --only API_TOKEN,DB_URL -- ./script.sh
+seal run --bundle secrets/base.sops.json --bundle secrets/app.sops.json -- ./script.sh
 seal run my-profile -- ./script.sh
-seal run --bundle secrets/profiles/app.sops.json -- ./script.sh
-seal run --bundle secrets/profiles/app.sops.json --only API_TOKEN,DB_URL -- ./script.sh
 
 # Decrypt using an age private key stored in 1Password
-seal --age-key-op-ref "op://Platform/sops-age-key/private key" run --bundle secrets/staging.sops.json -- ./script.sh
+seal --age-key-op-ref "op://Platform/sops-age-key/private key" run secrets/staging.sops.json -- ./script.sh
+
+# Check for or install a checksum-verified seal update (mise/Homebrew/Cargo installs print their manager command)
+seal update --check
+seal update
+seal update --version v0.6.0
 
 # Generate shell completions (bash, zsh, fish, powershell)
 seal completions zsh
@@ -89,7 +95,7 @@ op_ref = "op://platform-staging/sops-age-key/private key"
 
 ### `age` Key Resolution Precedence
 
-For any command that decrypts an existing bundle (`set`, `unset`, `import-op`, `deliver`, `rekey`, `run --bundle`):
+For any command that decrypts an existing bundle (`set`, `unset`, `import-op`, `deliver`, `rekey`, `run <bundle>` / `run --bundle`):
 
 1. Explicit CLI/env flags: `--age-key-file` / `SEAL_AGE_KEY_FILE` or `--age-key-op-ref` / `SEAL_AGE_KEY_OP_REF`
 2. First matching repository `.seal.toml` `[[keys]]` rule for the bundle's repo-relative path (cached `op read` → `SOPS_AGE_KEY`)
@@ -97,7 +103,7 @@ For any command that decrypts an existing bundle (`set`, `unset`, `import-op`, `
 4. Ambient `sops` environment (`SOPS_AGE_KEY_CMD`, `SOPS_AGE_KEY`, `SOPS_AGE_KEY_FILE`, or existing default SOPS `keys.txt`)
 5. Unconfigured: prompts interactively on a TTY to run `seal init`, or fails fast with `NotInitialized` in non-interactive / `--json` mode before prompting for any secret value.
 
-Zero-decryption commands (`list`, `keys`, `diff`, `verify`, `check`, `keygen`, `completions`, `set` for a brand-new bundle) and broker `seal run <profile>` never prompt or require initialization.
+Zero-decryption commands (`list`, `keys`, `diff`, `verify`, `check`, `keygen`, `update`, `completions`, `set` for a brand-new bundle) and broker `seal run <profile>` never prompt or require initialization.
 
 ## Installation
 
@@ -112,19 +118,19 @@ curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | 
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.5.0 SEAL_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.6.0 SEAL_INSTALL_DIR=/usr/local/bin sh
 ```
 
 ### 2. Via `mise` (recommended for pinned team & CI setups)
 
 ```sh
-mise use -g github:badmachines/seal@0.5.0
+mise use -g github:badmachines/seal@0.6.0
 ```
 
 ### 3. Via `cargo`
 
 ```sh
-cargo install --git https://github.com/badmachines/seal.git --tag v0.5.0 --locked
+cargo install --git https://github.com/badmachines/seal.git --tag v0.6.0 --locked
 ```
 
 ### Agent Skill (`SKILL.md`)

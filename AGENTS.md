@@ -5,7 +5,7 @@ Standalone Rust (Edition 2024) CLI and library for SOPS + `age` secrets, 1Passwo
 ## Architecture
 
 - `src/age_keys.rs` — Pure-Rust X25519 key generation (`x25519-dalek` + `getrandom` + `bech32`), Bech32 recipient validation (classic X25519, PQ, tagged, and hardware `age` plugins), and zero-allocation secret-marker redaction.
-- `src/atomic_fs.rs` — Shared atomic temp-file-and-rename writer (`write_file_atomic`) supporting both default umask (SOPS bundles) and private (`0700` newly created dirs, `0600` file, symlinked-parent refusal) permissions.
+- `src/atomic_fs.rs` — Shared atomic temp-file-and-rename writers (`write_file_atomic` for default umask or `0700`/`0600` private permissions, and `replace_executable_atomic` for `0755` symlink-safe executable replacement).
 - `src/process.rs` — Shared subprocess execution (`run_secret_command`), version parsing, and secret-scrubbing stderr sanitization (`sanitize_stderr`) with zeroized buffers.
 - `src/model.rs` — Guarded domain types (`SecretName`, `ProfileName`, `OpReference`, `OpItemSegment`, redacted `ZeroizeOnDrop` `SecretValue`, `UnsetMode`, `RekeyStatus`, structured output types).
 - `src/error.rs` — Structured opaque `SealError` enum; error messages never embed secret values or raw file snippets.
@@ -15,6 +15,7 @@ Standalone Rust (Edition 2024) CLI and library for SOPS + `age` secrets, 1Passwo
 - `src/onepassword.rs` — `OpRunner` trait + `ProcessOp` wrapper around `op read --no-newline` and stdin-only `op item create --format json -` (returning canonical ID-based `op://` refs and scrubbing raw response bytes).
 - `src/ops.rs` — Core sans-IO / mockable operations (`list`, `keys`, `diff`, `set`, `unset`, `import-op`, `deliver`, `rekey`, `verify`, `keygen`, `doctor`, `merge_local_bundles`, `filter_secrets`) with atomic bundle creation.
 - `src/exec.rs` — Scoped execution (`RunTarget`) via host root broker (`sudo -n`) or local in-memory bundle decryption (`CommandExt::exec` on Unix) with optional `--only` key allowlisting, stripping reserved secret-broker variables (`SOPS_*`, `AGE_*`, `INFISICAL_*`, `SEAL_*`, `OP_*`) on both paths.
+- `src/update.rs` — Sans-IO checksum-verified self-updater (`ReleaseFetcher` trait + `CurlFetcher` using `curl --proto =https --tlsv1.2`, pure-Rust `sha2::Sha256` verification, package-manager detection for `mise`/`homebrew`/`cargo`, safe `tar` extraction + `--version` smoke check, atomic `0755` binary replacement).
 - `src/cli.rs` & `src/main.rs` — Private `clap` v4 CLI module inside the binary crate (`libseal` stays CLI-free), `seal --skill` embedded skill emitter, and stdout/stderr formatting.
 - `SKILL.md` & `src/lib.rs` (`SKILL_MD`) — Embedded Agent Skill compiled into the binary via `include_str!("../SKILL.md")` and shipped in release archives.
 

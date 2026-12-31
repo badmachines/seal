@@ -104,6 +104,110 @@ pub(crate) fn write_file_atomic(
     Ok(())
 }
 
+/// Inspects `target_exe` before replacement, rejecting symlinks and non-regular
+/// files (allowing a not-yet-existing path).
+///
+/// # Errors
+///
+/// Returns [`SealError::SymlinkDisallowed`], [`SealError::NotARegularFile`],
+/// or [`SealError::Io`].
+pub(crate) fn preflight_executable_target(target_exe: &Path) -> Result<(), SealError> {
+    match fs::symlink_metadata(target_exe) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SealError::SymlinkDisallowed {
+                    path: target_exe.to_path_buf(),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(SealError::NotARegularFile {
+                    path: target_exe.to_path_buf(),
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(SealError::Io {
+            context: format!("inspecting executable {}", target_exe.display()),
+            source,
+        }),
+    }
+}
+
+/// Creates a single new directory with private `0o700` permissions on Unix.
+///
+/// # Errors
+///
+/// Returns [`SealError::Io`] if creation or permission enforcement fails.
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), SealError> {
+    let mut builder = DirBuilder::new();
+    configure_private_dir_builder(&mut builder);
+    builder.create(path).map_err(|source| SealError::Io {
+        context: format!("creating private directory {}", path.display()),
+        source,
+    })?;
+    enforce_private_dir_mode(path)
+}
+
+/// Atomically replaces `target_exe` with `source_bin` via a same-directory
+/// temporary file, `0o755` permissions on Unix, `sync_all`, and `fs::rename`.
+///
+/// Refuses to overwrite a symlink or non-regular file at `target_exe`.
+///
+/// # Errors
+///
+/// Returns [`SealError::SymlinkDisallowed`], [`SealError::NotARegularFile`],
+/// or [`SealError::Io`].
+pub(crate) fn replace_executable_atomic(
+    source_bin: &Path,
+    target_exe: &Path,
+) -> Result<(), SealError> {
+    preflight_executable_target(target_exe)?;
+
+    let parent = normalize_parent_dir(target_exe);
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".seal-update-tmp-{}-{seq}", std::process::id());
+    let tmp_path = parent.join(tmp_name);
+
+    let mut src = fs::File::open(source_bin).map_err(|source| SealError::Io {
+        context: format!("opening staged binary {}", source_bin.display()),
+        source,
+    })?;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    configure_executable_open_options(&mut opts);
+
+    let mut dst = opts.open(&tmp_path).map_err(|source| SealError::Io {
+        context: format!("creating temporary executable {}", tmp_path.display()),
+        source,
+    })?;
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    io::copy(&mut src, &mut dst).map_err(|source| SealError::Io {
+        context: format!("copying {} to {}", source_bin.display(), tmp_path.display()),
+        source,
+    })?;
+    dst.sync_all().map_err(|source| SealError::Io {
+        context: format!("syncing temporary executable {}", tmp_path.display()),
+        source,
+    })?;
+    drop(dst);
+
+    enforce_executable_file_mode(&tmp_path)?;
+
+    fs::rename(&tmp_path, target_exe).map_err(|source| SealError::Io {
+        context: format!(
+            "replacing {} with {}",
+            target_exe.display(),
+            tmp_path.display()
+        ),
+        source,
+    })?;
+    guard.persist();
+    Ok(())
+}
+
 fn ensure_parent_dir(parent: &Path, perms: AtomicWritePermissions) -> Result<(), SealError> {
     match perms {
         AtomicWritePermissions::Default => {
@@ -232,11 +336,38 @@ fn enforce_private_file_mode(_path: &Path) -> Result<(), SealError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn configure_executable_open_options(opts: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    opts.mode(0o755);
+}
+
+#[cfg(not(unix))]
+fn configure_executable_open_options(_opts: &mut OpenOptions) {}
+
+#[cfg(unix)]
+pub(crate) fn enforce_executable_file_mode(path: &Path) -> Result<(), SealError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| SealError::Io {
+        context: format!("setting 0755 permissions on {}", path.display()),
+        source,
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn enforce_executable_file_mode(_path: &Path) -> Result<(), SealError> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::Path;
 
-    use super::normalize_parent_dir;
+    use tempfile::TempDir;
+
+    use super::{normalize_parent_dir, replace_executable_atomic};
+    use crate::error::SealError;
 
     #[test]
     fn normalize_parent_dir_maps_bare_filename_to_dot() {
@@ -249,5 +380,56 @@ mod tests {
             normalize_parent_dir(Path::new("/tmp/seal.toml")),
             Path::new("/tmp")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_executable_atomic_cleans_up_temp_files_on_failure_and_sets_0755() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("seal");
+        fs::write(&target, b"old-bin").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Missing source fails without leaving any temporary files in target's parent.
+        let missing_src = dir.path().join("does-not-exist");
+        let err = replace_executable_atomic(&missing_src, &target).unwrap_err();
+        assert!(matches!(err, SealError::Io { .. }));
+        assert_eq!(fs::read(&target).unwrap(), b"old-bin");
+        let lingering: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".seal-"))
+            .collect();
+        assert!(lingering.is_empty());
+
+        // Symlinked target is refused before creating temp files.
+        let link = dir.path().join("seal-link");
+        symlink(&target, &link).unwrap();
+        let src = dir.path().join("new-bin");
+        fs::write(&src, b"new-bin").unwrap();
+        let sym_err = replace_executable_atomic(&src, &link).unwrap_err();
+        assert!(matches!(sym_err, SealError::SymlinkDisallowed { .. }));
+
+        // Rename failure (target parent is read-only or target replaced by dir) leaves no temp files.
+        let target_dir = dir.path().join("as-dir");
+        fs::create_dir(&target_dir).unwrap();
+        let dir_err = replace_executable_atomic(&src, &target_dir).unwrap_err();
+        assert!(matches!(dir_err, SealError::NotARegularFile { .. }));
+
+        // Success replaces atomically with 0755 mode and leaves no temp files.
+        replace_executable_atomic(&src, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-bin");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let lingering_after: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".seal-"))
+            .collect();
+        assert!(lingering_after.is_empty());
     }
 }

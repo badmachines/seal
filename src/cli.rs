@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
-use seal::model::{OpItemSegment, OpReference, SecretName, UserConfigMode};
+use seal::model::{OpItemSegment, OpReference, SecretName, UserConfigMode, VersionTag};
 use seal::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH};
 
 /// CLI value-enum wrapper for [`UserConfigMode`] (keeps `libseal` free of `clap`).
@@ -216,30 +216,37 @@ pub enum Commands {
 
     /// Execute a command with scoped secrets injected into its environment.
     Run {
-        /// Comma-separated host broker profile names.
+        /// Bundle file path (resolved against `--repo` first) or comma-separated host broker profile names.
         #[arg(
-            value_name = "PROFILES",
+            value_name = "TARGET",
             required_unless_present = "bundles",
             conflicts_with = "bundles"
         )]
-        profiles: Option<String>,
+        target: Option<String>,
 
         /// Decrypt local SOPS bundle(s) directly (relative paths resolve against `--repo` first).
         #[arg(long = "bundle", value_name = "PATH")]
         bundles: Vec<PathBuf>,
 
-        /// Restrict injected secrets to a comma-separated allowlist of keys (local `--bundle` mode only).
-        #[arg(
-            long = "only",
-            value_name = "KEYS",
-            value_delimiter = ',',
-            conflicts_with = "profiles"
-        )]
+        /// Restrict injected secrets to a comma-separated allowlist of keys (local bundle mode only).
+        #[arg(long = "only", value_name = "KEYS", value_delimiter = ',')]
         only: Vec<SecretName>,
 
         /// Command and arguments to execute after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+
+    /// Check for or install a checksum-verified `seal` release update.
+    #[command(disable_version_flag = true)]
+    Update {
+        /// Check for available updates without downloading or modifying the binary.
+        #[arg(long)]
+        check: bool,
+
+        /// Target release version tag (e.g. `v0.6.0` or `0.6.0`; defaults to latest).
+        #[arg(long = "version", value_name = "TAG")]
+        version: Option<VersionTag>,
     },
 
     /// Generate shell completion script for bash, zsh, fish, or powershell.

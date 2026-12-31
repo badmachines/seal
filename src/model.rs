@@ -1,10 +1,11 @@
 //! Domain types and structured output models for `seal`.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::age_keys::contains_secret_marker;
@@ -757,4 +758,284 @@ pub struct DoctorReport {
     pub seal_config: SealConfigStatus,
     /// Status of the host broker `policy.json`.
     pub broker_policy: BrokerPolicyStatus,
+}
+
+/// Canonical GitHub repository hosting `seal` releases.
+pub const GITHUB_REPO: &str = "badmachines/seal";
+
+/// External package manager detected as owning the installed `seal` binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageManager {
+    /// Installed via `mise`.
+    Mise,
+    /// Installed via Homebrew (`brew`).
+    Homebrew,
+    /// Installed via `cargo install`.
+    Cargo,
+}
+
+impl PackageManager {
+    /// Returns the canonical lowercase manager name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mise => "mise",
+            Self::Homebrew => "homebrew",
+            Self::Cargo => "cargo",
+        }
+    }
+
+    /// Returns the recommended upgrade command for this package manager.
+    #[must_use]
+    pub fn upgrade_command(self, tag: &VersionTag) -> String {
+        match self {
+            Self::Mise => format!("mise upgrade github:{GITHUB_REPO}"),
+            Self::Homebrew => "brew upgrade seal".to_owned(),
+            Self::Cargo => format!(
+                "cargo install --git https://github.com/{GITHUB_REPO}.git --tag {tag} --locked"
+            ),
+        }
+    }
+}
+
+impl fmt::Display for PackageManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PrereleaseIdent {
+    Numeric(u64),
+    Alphanumeric(String),
+}
+
+impl Ord for PrereleaseIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::Alphanumeric(_)) => Ordering::Less,
+            (Self::Alphanumeric(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::Alphanumeric(a), Self::Alphanumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A strictly validated, normalized semantic version release tag (e.g. `v0.6.0`).
+///
+/// Implements Semantic Versioning 2.0.0 precedence ordering: numeric
+/// `(major, minor, patch)` comparison followed by prerelease comparison where
+/// normal releases sort higher than prereleases and numeric prerelease
+/// identifiers sort numerically below alphanumeric identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VersionTag {
+    raw: String,
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<PrereleaseIdent>,
+}
+
+impl VersionTag {
+    /// Parses and normalizes a semantic version tag (`vX.Y.Z` or `X.Y.Z`, with
+    /// optional `-prerelease`), rejecting leading zeros on numeric components,
+    /// path separators, `..`, whitespace, and control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SealError::InvalidVersionTag`] when malformed.
+    pub fn parse(raw: &str) -> Result<Self, SealError> {
+        const MAX_TAG_LEN: usize = 64;
+
+        let err = |reason: &str| SealError::InvalidVersionTag {
+            tag: raw.to_owned(),
+            reason: reason.to_owned(),
+        };
+
+        if raw.is_empty() {
+            return Err(err("must not be empty"));
+        }
+        if raw.len() > MAX_TAG_LEN {
+            return Err(err("exceeds maximum length of 64 characters"));
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(err("must not contain control characters"));
+        }
+        if raw.contains('/') || raw.contains('\\') || raw.contains("..") {
+            return Err(err("must not contain path separators or '..'"));
+        }
+        if raw != raw.trim() {
+            return Err(err("must not contain leading or trailing whitespace"));
+        }
+
+        let core = raw.strip_prefix('v').unwrap_or(raw);
+        let (xyz, prerelease_raw) = match core.split_once('-') {
+            Some((left, right)) => (left, Some(right)),
+            None => (core, None),
+        };
+
+        let mut parts = xyz.split('.');
+        let (Some(major_str), Some(minor_str), Some(patch_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(err("expected semver tag like v0.6.0 or 0.6.0"));
+        };
+
+        let major = parse_semver_u64(major_str, &err)?;
+        let minor = parse_semver_u64(minor_str, &err)?;
+        let patch = parse_semver_u64(patch_str, &err)?;
+
+        let mut prerelease = Vec::new();
+        if let Some(pre) = prerelease_raw {
+            if pre.is_empty() {
+                return Err(err("prerelease suffix must not be empty"));
+            }
+            for ident in pre.split('.') {
+                if ident.is_empty()
+                    || !ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err(err(
+                        "prerelease identifiers must be non-empty ASCII [0-9A-Za-z-]",
+                    ));
+                }
+                if ident.bytes().all(|b| b.is_ascii_digit()) {
+                    let num = parse_semver_u64(ident, &err)?;
+                    prerelease.push(PrereleaseIdent::Numeric(num));
+                } else {
+                    prerelease.push(PrereleaseIdent::Alphanumeric(ident.to_owned()));
+                }
+            }
+        }
+
+        Ok(Self {
+            raw: format!("v{core}"),
+            major,
+            minor,
+            patch,
+            prerelease,
+        })
+    }
+
+    /// Returns the normalized tag including the leading `v` (e.g. `v0.6.0`).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Returns the semantic version without the leading `v` (e.g. `0.6.0`).
+    #[must_use]
+    pub fn without_v(&self) -> &str {
+        self.raw.strip_prefix('v').unwrap_or(&self.raw)
+    }
+}
+
+fn parse_semver_u64(part: &str, make_err: &dyn Fn(&str) -> SealError) -> Result<u64, SealError> {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(make_err("numeric version components must be ASCII digits"));
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return Err(make_err(
+            "numeric version components must not have leading zeros",
+        ));
+    }
+    match part.parse::<u64>() {
+        Ok(num) => Ok(num),
+        Err(_parse_err) => Err(make_err("numeric version component overflows u64")),
+    }
+}
+
+impl Ord for VersionTag {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
+    }
+}
+
+impl PartialOrd for VersionTag {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Serialize for VersionTag {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.raw)
+    }
+}
+
+impl FromStr for VersionTag {
+    type Err = SealError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for VersionTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+/// Outcome status of `seal update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStatus {
+    /// Installed binary already matches (or is newer than) the target release version.
+    UpToDate,
+    /// A different release version is available (`--check` mode).
+    UpdateAvailable,
+    /// Binary was verified and atomically replaced with the target release.
+    Updated,
+}
+
+impl fmt::Display for UpdateStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UpToDate => f.write_str("up-to-date"),
+            Self::UpdateAvailable => f.write_str("update-available"),
+            Self::Updated => f.write_str("updated"),
+        }
+    }
+}
+
+/// Structured result of `seal update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpdateOutcome {
+    /// Currently installed version tag (e.g. `v0.6.0`).
+    pub current_version: VersionTag,
+    /// Resolved target release version tag (e.g. `v0.6.0`).
+    pub target_version: VersionTag,
+    /// Update status (`up_to_date`, `update_available`, or `updated`).
+    pub status: UpdateStatus,
+    /// Target platform triple (e.g. `x86_64-unknown-linux-musl`).
+    pub target: String,
+    /// Path of the installed `seal` executable.
+    pub install_path: PathBuf,
+    /// Package manager owning `install_path`, when detected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<PackageManager>,
+    /// Recommended upgrade command when `managed_by` is present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_command: Option<String>,
 }

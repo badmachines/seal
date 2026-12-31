@@ -12,6 +12,7 @@ pub mod ops;
 pub mod policy;
 pub(crate) mod process;
 pub mod sops;
+pub mod update;
 
 /// Embedded Agent Skill (`SKILL.md`) documenting safe `seal` workflows and invariants.
 pub const SKILL_MD: &str = include_str!("../SKILL.md");

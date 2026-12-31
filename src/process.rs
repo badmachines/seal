@@ -1,7 +1,7 @@
 //! Shared subprocess execution, version parsing, and secret-safe stderr
 //! sanitization for `sops` and `op` adapters.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 
 use zeroize::Zeroizing;
@@ -86,6 +86,101 @@ pub(crate) fn run_secret_command(
     }
 
     Ok(stdout)
+}
+
+/// Executes a non-secret external command with null stdin, capturing stdout
+/// and returning a sanitized [`SealError::ExternalCommandFailed`] on failure.
+///
+/// # Errors
+///
+/// Returns [`SealError::Io`] or [`SealError::ExternalCommandFailed`].
+pub(crate) fn run_command(cmd: &mut Command, program_label: &str) -> Result<Vec<u8>, SealError> {
+    let output = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|source| SealError::Io {
+            context: format!("spawning {program_label}"),
+            source,
+        })?;
+    if !output.status.success() {
+        return Err(SealError::ExternalCommandFailed {
+            program: program_label.to_owned(),
+            status: output.status.code(),
+            stderr: sanitize_stderr(&output.stderr),
+        });
+    }
+    Ok(output.stdout)
+}
+
+/// Executes a non-secret external command while bounding stdout in memory to
+/// `max_stdout_bytes`, killing and reaping the child immediately if exceeded.
+///
+/// # Errors
+///
+/// Returns [`SealError::Io`], [`SealError::UpdateFailed`], or
+/// [`SealError::ExternalCommandFailed`].
+pub(crate) fn run_command_bounded(
+    cmd: &mut Command,
+    program_label: &str,
+    max_stdout_bytes: usize,
+) -> Result<Vec<u8>, SealError> {
+    const MAX_STDERR_READ: u64 = 64 * 1024;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|source| SealError::Io {
+        context: format!("spawning {program_label}"),
+        source,
+    })?;
+
+    let limit = u64::try_from(max_stdout_bytes).unwrap_or(u64::MAX);
+    let mut stdout_buf = Vec::new();
+    let mut exceeded = false;
+
+    if let Some(stdout) = child.stdout.take() {
+        stdout
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut stdout_buf)
+            .map_err(|source| SealError::Io {
+                context: format!("reading stdout from {program_label}"),
+                source,
+            })?;
+        if stdout_buf.len() > max_stdout_bytes {
+            exceeded = true;
+            let _ = child.kill();
+        }
+    }
+
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(MAX_STDERR_READ).read_to_end(&mut stderr_buf);
+    }
+
+    let status = child.wait().map_err(|source| SealError::Io {
+        context: format!("waiting on {program_label}"),
+        source,
+    })?;
+
+    if exceeded {
+        return Err(SealError::UpdateFailed {
+            context: format!("reading output from {program_label}"),
+            reason: format!("response exceeds {max_stdout_bytes} byte limit"),
+        });
+    }
+
+    if !status.success() {
+        return Err(SealError::ExternalCommandFailed {
+            program: program_label.to_owned(),
+            status: status.code(),
+            stderr: sanitize_stderr(&stderr_buf),
+        });
+    }
+
+    Ok(stdout_buf)
 }
 
 /// Extracts the first non-empty trimmed line from `<tool> --version` stdout.

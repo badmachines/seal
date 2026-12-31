@@ -10,7 +10,7 @@ use crate::config::AgeKeyResolver;
 use crate::error::SealError;
 use crate::model::{SecretName, is_reserved_env_name};
 use crate::ops::{filter_secrets, merge_local_bundles};
-use crate::policy::BrokerPolicy;
+use crate::policy::{BrokerPolicy, parse_profile_list};
 use crate::sops::SopsRunner;
 
 /// Execution mode for `seal run`.
@@ -108,6 +108,7 @@ pub fn run_via_broker(
     if command.is_empty() {
         return Err(SealError::MissingRunCommand);
     }
+    let _syntax_ok = parse_profile_list(profiles_csv)?;
     let policy = BrokerPolicy::load(policy_path)?;
     let _validated = policy.validate_profile_selection(profiles_csv, policy_path)?;
 

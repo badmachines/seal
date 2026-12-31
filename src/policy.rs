@@ -359,22 +359,11 @@ impl BrokerPolicy {
         raw_list: &str,
         policy_path: &Path,
     ) -> Result<Vec<ProfileName>, SealError> {
-        if raw_list.is_empty() {
-            return Err(SealError::InvalidProfileName {
-                name: String::new(),
-            });
-        }
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        let mut parsed = Vec::new();
+        let parsed = parse_profile_list(raw_list)?;
         let mut first_profile: Option<(&str, &str)> = None;
 
-        for token in raw_list.split(',') {
-            let profile = ProfileName::parse(token)?;
-            if !seen.insert(token) {
-                return Err(SealError::DuplicateProfile {
-                    profile: token.to_owned(),
-                });
-            }
+        for profile in &parsed {
+            let token = profile.as_str();
             let Some(meta) = self.profiles.get(token) else {
                 return Err(SealError::ProfileNotFound {
                     profile: token.to_owned(),
@@ -393,11 +382,37 @@ impl BrokerPolicy {
             } else {
                 first_profile = Some((token, meta.company.as_str()));
             }
-            parsed.push(profile);
         }
 
         Ok(parsed)
     }
+}
+
+/// Parses and validates a comma-separated list of broker profile names without
+/// consulting the host policy file, rejecting empty lists, invalid syntax, and
+/// duplicates.
+///
+/// # Errors
+///
+/// Returns [`SealError::InvalidProfileName`] or [`SealError::DuplicateProfile`].
+pub fn parse_profile_list(raw_list: &str) -> Result<Vec<ProfileName>, SealError> {
+    if raw_list.is_empty() {
+        return Err(SealError::InvalidProfileName {
+            name: String::new(),
+        });
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut parsed = Vec::new();
+    for token in raw_list.split(',') {
+        let profile = ProfileName::parse(token)?;
+        if !seen.insert(token) {
+            return Err(SealError::DuplicateProfile {
+                profile: token.to_owned(),
+            });
+        }
+        parsed.push(profile);
+    }
+    Ok(parsed)
 }
 
 /// Verifies that `path` exists as a regular file and is not a symlink.

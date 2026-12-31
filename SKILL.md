@@ -28,10 +28,11 @@ installed binary; `seal --skill` prints this document verbatim.
 - **Never read raw secret material:** Do not open `.env` files, raw `age`
   private key files (`keys.txt`), or decrypted dumps.
 - **Inspect without decrypting first:** `list`, `keys`, `diff`, `verify`,
-  `check`, `keygen`, `completions`, and `--skill` require no `age` private key.
+  `check`, `keygen`, `update`, `completions`, and `--skill` require no `age`
+  private key.
 - **Scope injection to one command:** Invoke `seal run` per command, never for
-  an interactive shell. Use `--only KEY1,KEY2` in local `--bundle` mode for
-  least privilege.
+  an interactive shell. Use `--only KEY1,KEY2` in local bundle mode for least
+  privilege.
 - **Strict environment guardrails:** `seal run` strips `SOPS_*`, `AGE_*`,
   `INFISICAL_*`, `SEAL_*`, and `OP_*` (`OP_SERVICE_ACCOUNT_TOKEN`,
   `OP_CONNECT_TOKEN`, `OP_SESSION_*`) on both broker and local paths, rejects
@@ -62,8 +63,9 @@ seal verify --json  # encryption, sops.mac, .sops.yaml recipients, .seal.toml pa
 | `seal unset <bundle> <KEY> [--if-exists]` | Remove a key from an existing bundle | Yes |
 | `seal rekey [paths...]` | Re-encrypt data keys for bundles drifted from `.sops.yaml` (idempotent) | Drifted only |
 | `seal keygen --op-vault <VAULT> --op-title <TITLE>` | Generate X25519 `age` keypair in zeroized RAM into 1Password (prints public key + `op_ref`) | No |
-| `seal run <profile[,...]> -- <cmd...>` | Run command via host root broker (single-company boundary enforced) | Host broker |
-| `seal run --bundle <path> [--bundle ...] [--only K1,K2] -- <cmd...>` | Decrypt local bundle(s) in memory and exec command with scoped env | Yes |
+| `seal run <bundle\|profile[,...]> [--only K1,K2] -- <cmd...>` | Run command with scoped env from a positional bundle path (decrypted in memory) or host broker profile(s) (`--only` local only) | Local / broker |
+| `seal run --bundle <path> [--bundle ...] [--only K1,K2] -- <cmd...>` | Decrypt one or more local bundles in memory and exec command with scoped env | Yes |
+| `seal update [--check] [--version <TAG>]` | Check for or install a checksum-verified release update (refuses to mutate mise/Homebrew/Cargo installs) | No |
 | `seal completions <bash\|zsh\|fish\|powershell>` | Print shell completion script | No |
 | `seal --skill` | Print this embedded `SKILL.md` to stdout and exit (no disk/tool/init access) | No |
 
@@ -76,7 +78,7 @@ disables interactive prompts), `--repo <path>` (`SEAL_REPO`), `--age-key-file`
 ## Age Key Resolution (5-Tier Precedence)
 
 Applies to commands that decrypt an existing bundle (`set`, `unset`,
-`import-op`, `deliver`, `rekey`, `run --bundle`):
+`import-op`, `deliver`, `rekey`, `run <bundle>` / `run --bundle`):
 
 1. **Explicit CLI/env flags:** `--age-key-file` / `SEAL_AGE_KEY_FILE` or
    `--age-key-op-ref` / `SEAL_AGE_KEY_OP_REF` (mutually exclusive).

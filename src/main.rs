@@ -22,8 +22,8 @@ use seal::config::{
 use seal::error::SealError;
 use seal::exec::{RunTarget, execute};
 use seal::model::{
-    InitOutcome, OpItemSegment, OpReference, SecretName, SecretValue, UnsetMode, UserConfigMode,
-    WriteOutcome,
+    BundleFormat, InitOutcome, OpItemSegment, OpReference, SecretName, SecretValue, UnsetMode,
+    UpdateStatus, UserConfigMode, VersionTag, WriteOutcome,
 };
 use seal::onepassword::{OpRunner, ProcessOp};
 use seal::ops::{
@@ -33,6 +33,7 @@ use seal::ops::{
 };
 use seal::policy::resolve_bundle_input;
 use seal::sops::{ProcessSops, SopsRunner};
+use seal::update::{CurlFetcher, UpdateOptions, update_binary};
 
 #[derive(Clone, Copy)]
 struct InitCmdArgs<'a> {
@@ -44,7 +45,7 @@ struct InitCmdArgs<'a> {
 
 #[derive(Clone, Copy)]
 struct RunCmdArgs<'a> {
-    profiles: Option<&'a str>,
+    target: Option<&'a str>,
     bundles: &'a [PathBuf],
     only: &'a [SecretName],
     command: &'a [String],
@@ -215,19 +216,20 @@ fn dispatch(
         Commands::Keygen { op_vault, op_title } => cmd_keygen(cli, &op, op_vault, op_title, out),
         Commands::Check => cmd_check(cli, &sops, &op, out),
         Commands::Run {
-            profiles,
+            target,
             bundles,
             only,
             command,
         } => {
             let args = RunCmdArgs {
-                profiles: profiles.as_deref(),
+                target: target.as_deref(),
                 bundles,
                 only,
                 command,
             };
             cmd_run(cli, &sops, &op, args, err_out)
         }
+        Commands::Update { check, version } => cmd_update(cli, *check, version.as_ref(), out),
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
             generate(*shell, &mut cmd, "seal", out);
@@ -1032,6 +1034,10 @@ fn cmd_check(
     })
 }
 
+fn is_positional_bundle_target(target: &str) -> bool {
+    BundleFormat::from_path(Path::new(target)).is_ok() || target.contains(['/', '\\', '.'])
+}
+
 fn cmd_run(
     cli: &Cli,
     sops: &ProcessSops,
@@ -1039,21 +1045,33 @@ fn cmd_run(
     args: RunCmdArgs<'_>,
     err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
-    let code = if let Some(profiles_csv) = args.profiles {
+    let code = if let Some(target) = args.target
+        && !is_positional_bundle_target(target)
+    {
+        if !args.only.is_empty() {
+            return Err(SealError::Config {
+                context: "validating `seal run` flags".to_owned(),
+                reason: "--only is only supported for local bundle paths, not host broker profiles"
+                    .to_owned(),
+            });
+        }
         execute(
             RunTarget::Broker {
                 policy_path: &cli.policy,
                 broker_path: &cli.broker,
-                profiles_csv,
+                profiles_csv: target,
             },
             args.command,
         )?
     } else {
-        let resolved_bundles: Vec<PathBuf> = args
-            .bundles
-            .iter()
-            .map(|bundle| resolve_bundle_input(bundle, &cli.repo))
-            .collect::<Result<Vec<_>, _>>()?;
+        let resolved_bundles: Vec<PathBuf> = if let Some(target) = args.target {
+            vec![resolve_bundle_input(Path::new(target), &cli.repo)?]
+        } else {
+            args.bundles
+                .iter()
+                .map(|bundle| resolve_bundle_input(bundle, &cli.repo))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         with_key_resolver(cli, sops, op, can_prompt_init(cli), err_out, |keys| {
             execute(
                 RunTarget::Local {
@@ -1070,6 +1088,77 @@ fn cmd_run(
 
     let exit = u8::try_from(code).unwrap_or(1);
     Ok(ExitCode::from(exit))
+}
+
+fn cmd_update(
+    cli: &Cli,
+    check: bool,
+    version: Option<&VersionTag>,
+    out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let install_path = env::current_exe().map_err(|source| SealError::Io {
+        context: "resolving current seal executable path".to_owned(),
+        source,
+    })?;
+    let current_version = VersionTag::parse(env!("CARGO_PKG_VERSION"))?;
+    let fetcher = CurlFetcher::new();
+    let options = UpdateOptions {
+        current_version,
+        requested_version: version.cloned(),
+        check_only: check,
+        install_path,
+    };
+    let outcome = update_binary(&fetcher, &options)?;
+
+    if cli.json {
+        write_json(out, &outcome)?;
+    } else {
+        match outcome.status {
+            UpdateStatus::UpToDate => {
+                write_line(
+                    out,
+                    &format!(
+                        "{}\t{}\t({})",
+                        outcome.status,
+                        outcome.current_version,
+                        outcome.install_path.display()
+                    ),
+                )?;
+            }
+            UpdateStatus::UpdateAvailable => {
+                write_line(
+                    out,
+                    &format!(
+                        "{}\t{} -> {}\t({})",
+                        outcome.status,
+                        outcome.current_version,
+                        outcome.target_version,
+                        outcome.target
+                    ),
+                )?;
+            }
+            UpdateStatus::Updated => {
+                write_line(
+                    out,
+                    &format!(
+                        "{}\t{} -> {}\t({})\t{}",
+                        outcome.status,
+                        outcome.current_version,
+                        outcome.target_version,
+                        outcome.target,
+                        outcome.install_path.display()
+                    ),
+                )?;
+            }
+        }
+        if let (Some(manager), Some(upgrade_cmd)) = (outcome.managed_by, &outcome.upgrade_command) {
+            write_line(
+                out,
+                &format!("managed-by\t{manager}\t(upgrade with: {upgrade_cmd})"),
+            )?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn read_secret_input(

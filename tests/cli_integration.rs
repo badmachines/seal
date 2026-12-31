@@ -3424,3 +3424,260 @@ fn cli_no_args_and_skill_exclusivity_and_help_version() {
     assert!(version.status.success());
     assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
+
+#[test]
+fn cli_update_check_never_triggers_not_initialized_and_emits_structured_json() {
+    let empty_dir = TempDir::new().unwrap();
+    let empty_str = empty_dir.path().to_str().unwrap();
+    let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+
+    // Matching `--version` resolves offline as UpToDate without requiring `seal init` or `curl`.
+    let up_to_date = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(empty_dir.path())
+        .env_clear()
+        .env("HOME", empty_str)
+        .env("XDG_CONFIG_HOME", empty_str)
+        .env("PATH", "")
+        .args(["--json", "update", "--check", "--version", &current_tag])
+        .output()
+        .unwrap();
+    assert!(
+        up_to_date.status.success(),
+        "expected `seal update --check --version {current_tag}` to succeed, stderr: {}",
+        String::from_utf8_lossy(&up_to_date.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&up_to_date.stdout).unwrap();
+    assert_eq!(json["status"], "up_to_date");
+    assert_eq!(json["current_version"], current_tag);
+    assert_eq!(json["target_version"], current_tag);
+    assert!(json["target"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(json["install_path"].as_str().is_some_and(|p| !p.is_empty()));
+
+    // Without `--version` and with empty PATH, `seal update --check` fails on `curl`, never `NotInitialized`.
+    let no_curl = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(empty_dir.path())
+        .env_clear()
+        .env("HOME", empty_str)
+        .env("XDG_CONFIG_HOME", empty_str)
+        .env("PATH", "")
+        .args(["update", "--check"])
+        .output()
+        .unwrap();
+    assert!(!no_curl.status.success());
+    let no_curl_stderr = String::from_utf8_lossy(&no_curl.stderr);
+    assert!(!no_curl_stderr.contains("seal is not initialized"));
+
+    // Malformed `--version` tag is rejected immediately.
+    let bad_tag = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(empty_dir.path())
+        .args(["update", "--check", "--version", "../v0.6.0"])
+        .output()
+        .unwrap();
+    assert!(!bad_tag.status.success());
+    assert!(String::from_utf8_lossy(&bad_tag.stderr).contains("invalid version tag"));
+}
+
+#[cfg(unix)]
+#[test]
+fn end_to_end_run_positional_bundle_and_broker_only_rejection() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let secret_one = "positional-run-secret-111";
+    let secret_two = "positional-run-secret-222";
+    let bundle = "secrets/profiles/demo.sops.json";
+
+    for (k, v) in [("API_TOKEN", secret_one), ("SECOND_KEY", secret_two)] {
+        assert!(
+            fx.run_seal(&["set", bundle, k, "--stdin"], Some(v.as_bytes()), true)
+                .status
+                .success()
+        );
+    }
+
+    // 1. Positional bundle path injects all secrets and strips reserved env vars.
+    let pos_run = fx.run_seal_with_env(
+        &["run", bundle, "--", "/usr/bin/env"],
+        None,
+        true,
+        &[("OP_SERVICE_ACCOUNT_TOKEN", "ops_must_strip")],
+    );
+    assert!(
+        pos_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pos_run.stderr)
+    );
+    let pos_stdout = String::from_utf8_lossy(&pos_run.stdout);
+    assert!(pos_stdout.contains(&format!("API_TOKEN={secret_one}")));
+    assert!(pos_stdout.contains(&format!("SECOND_KEY={secret_two}")));
+    assert!(!pos_stdout.contains("OP_SERVICE_ACCOUNT_TOKEN"));
+
+    // 2. Positional bundle path supports `--only`.
+    let pos_only = fx.run_seal(
+        &["run", bundle, "--only", "API_TOKEN", "--", "/usr/bin/env"],
+        None,
+        true,
+    );
+    assert!(
+        pos_only.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pos_only.stderr)
+    );
+    let only_stdout = String::from_utf8_lossy(&pos_only.stdout);
+    assert!(only_stdout.contains(&format!("API_TOKEN={secret_one}")));
+    assert!(!only_stdout.contains("SECOND_KEY="));
+
+    // 3. Host broker profile with `--only` is cleanly rejected.
+    let broker_only = fx.run_seal(
+        &["run", "demo", "--only", "API_TOKEN", "--", "/usr/bin/env"],
+        None,
+        true,
+    );
+    assert!(!broker_only.status.success());
+    let broker_only_stderr = String::from_utf8_lossy(&broker_only.stderr);
+    assert!(
+        broker_only_stderr.contains("--only"),
+        "expected clear --only rejection, got: {broker_only_stderr}"
+    );
+
+    // 4. Invalid broker profile name returns InvalidProfileName (both with valid policy and on non-broker hosts without policy).
+    let policy_str = fx.policy_path.to_str().unwrap();
+    let bad_profile = fx.run_seal(
+        &[
+            "--policy",
+            policy_str,
+            "run",
+            "BAD_PROFILE",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        true,
+    );
+    assert!(!bad_profile.status.success());
+    let bad_profile_stderr = String::from_utf8_lossy(&bad_profile.stderr);
+    assert!(
+        bad_profile_stderr.contains("invalid profile name"),
+        "expected InvalidProfileName, got: {bad_profile_stderr}"
+    );
+    assert!(!bad_profile_stderr.contains("bundle not found"));
+
+    let missing_policy = fx.dir.path().join("absent-policy.json");
+    let bad_profile_no_policy = fx.run_seal(
+        &[
+            "--policy",
+            missing_policy.to_str().unwrap(),
+            "run",
+            "BAD_PROFILE",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        true,
+    );
+    assert!(!bad_profile_no_policy.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_profile_no_policy.stderr).contains("invalid profile name")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn end_to_end_run_positional_target_disambiguation_and_uninit_guardrail() {
+    let Some(fx) = E2eFixture::setup() else {
+        return;
+    };
+    let secret_one = "disambig-run-secret-111";
+    let bundle = "secrets/profiles/demo.sops.json";
+    let policy_str = fx.policy_path.to_str().unwrap();
+
+    assert!(
+        fx.run_seal(
+            &["set", bundle, "API_TOKEN", "--stdin"],
+            Some(secret_one.as_bytes()),
+            true,
+        )
+        .status
+        .success()
+    );
+
+    // 1. Bare bundle filename (`demo.sops.json`) and dot-relative path resolve as local bundles.
+    let bare_bundle_run = Command::new(env!("CARGO_BIN_EXE_seal"))
+        .current_dir(fx.repo.join("secrets/profiles"))
+        .env("SEAL_AGE_KEY_FILE", &fx.key_file)
+        .args([
+            "--repo",
+            fx.repo.to_str().unwrap(),
+            "run",
+            "demo.sops.json",
+            "--",
+            "/usr/bin/env",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bare_bundle_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bare_bundle_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bare_bundle_run.stdout)
+            .contains(&format!("API_TOKEN={secret_one}"))
+    );
+
+    let dot_rel_run = fx.run_seal(
+        &[
+            "run",
+            "./secrets/profiles/demo.sops.json",
+            "--",
+            "/usr/bin/env",
+        ],
+        None,
+        true,
+    );
+    assert!(
+        dot_rel_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dot_rel_run.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dot_rel_run.stdout).contains(&format!("API_TOKEN={secret_one}"))
+    );
+
+    // 2. Non-sops paths (`foo/bar`, `.sops.yaml`) route to bundle validation;
+    // comma-separated broker profiles (`alpha,beta`) route to broker policy validation.
+    for (target, expected_stderr) in [
+        ("foo/bar", "bundle not found"),
+        (".sops.yaml", "unsupported bundle extension"),
+        ("alpha,beta", "is not declared in"),
+    ] {
+        let out = fx.run_seal(
+            &["--policy", policy_str, "run", target, "--", "/usr/bin/env"],
+            None,
+            true,
+        );
+        assert!(!out.status.success(), "expected failure for {target}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_stderr),
+            "target={target}: expected {expected_stderr:?}, got: {stderr}"
+        );
+    }
+
+    // 4. Positional bundle path respects unconfigured NotInitialized guardrail.
+    let empty_home = TempDir::new().unwrap();
+    let empty_home_str = empty_home.path().to_str().unwrap();
+    let user_cfg = empty_home.path().join("seal/config.toml");
+    let uninit = fx.run_seal_with_env(
+        &["run", bundle, "--", "/usr/bin/env"],
+        None,
+        false,
+        &[
+            ("HOME", empty_home_str),
+            ("XDG_CONFIG_HOME", empty_home_str),
+            ("SEAL_CONFIG", user_cfg.to_str().unwrap()),
+        ],
+    );
+    assert!(!uninit.status.success());
+    assert!(String::from_utf8_lossy(&uninit.stderr).contains("seal is not initialized"));
+}
