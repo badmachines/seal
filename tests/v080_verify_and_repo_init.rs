@@ -985,3 +985,173 @@ fn init_repo_rejects_cross_mode_flags_invalid_envs_and_leaked_ops_keys() {
     assert!(!sops_yaml.contains("tier0_se"));
     assert!(run_seal(repo, &["verify", "--strict"]).status.success());
 }
+
+#[test]
+fn verify_never_echoes_private_key_in_sops_age_recipient_drift() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join("secrets")).unwrap();
+
+    let (expected_pub, leaked_priv) = gen_x25519_pair();
+    write_sops_yaml(repo, &[&expected_pub]);
+
+    fs::write(
+        repo.join("secrets/leaked_recipient.sops.json"),
+        format!(
+            r#"{{
+  "API_KEY": "{VALID_ENC_STR}",
+  "sops": {{
+    "mac": "{VALID_ENC_MAC}",
+    "age": [
+      {{ "recipient": "{leaked_priv}" }}
+    ]
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+
+    for args in [
+        &["verify"][..],
+        &["--json", "verify"][..],
+        &["verify", "--strict"][..],
+        &["--json", "verify", "--strict"][..],
+    ] {
+        let out = run_seal(repo, args);
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(&leaked_priv),
+            "stdout leaked private key for {args:?}: {stdout}"
+        );
+        assert!(
+            !stderr.contains(&leaked_priv),
+            "stderr leaked private key for {args:?}: {stderr}"
+        );
+        assert!(
+            stdout.contains("[REDACTED]"),
+            "expected [REDACTED] marker in stdout for {args:?}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn verify_strict_catches_plaintext_bundles_under_target_node_modules_and_nested_git() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join("secrets/target")).unwrap();
+    fs::create_dir_all(repo.join("secrets/node_modules")).unwrap();
+    fs::create_dir_all(repo.join("secrets/.git")).unwrap();
+
+    let key = gen_x25519_recipient();
+    write_sops_yaml(repo, &[&key]);
+
+    let leak_sentinel = "PLAINTEXT_UNDER_TARGET_SENTINEL_773";
+    fs::write(
+        repo.join("secrets/target/leak.sops.json"),
+        format!(
+            r#"{{
+  "API_KEY": "{leak_sentinel}",
+  "sops": {{
+    "mac": "{VALID_ENC_MAC}",
+    "age": [{{ "recipient": "{key}" }}]
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("secrets/node_modules/leak.sops.yaml"),
+        format!(
+            r#"API_KEY: "{leak_sentinel}"
+sops:
+  mac: "{VALID_ENC_MAC}"
+  age:
+    - recipient: "{key}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let out = run_seal(repo, &["--json", "verify", "--strict"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains(leak_sentinel));
+
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["checked"], 2);
+    assert_eq!(report["failed"], 2);
+
+    let bundle_paths: Vec<&str> = report["bundles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bundle_paths,
+        vec![
+            "secrets/node_modules/leak.sops.yaml",
+            "secrets/target/leak.sops.json",
+        ]
+    );
+    let strays: Vec<&str> = report["stray_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(strays, vec!["secrets/.git"]);
+}
+
+#[test]
+fn verify_rejects_duplicate_json_keys_that_shadow_plaintext_values() {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join("secrets")).unwrap();
+
+    let key = gen_x25519_recipient();
+    write_sops_yaml(repo, &[&key]);
+
+    let shadowed_secret = "SHADOWED_DUPLICATE_KEY_PLAINTEXT_664";
+    fs::write(
+        repo.join("secrets/dup.sops.json"),
+        format!(
+            r#"{{
+  "API_KEY": "{shadowed_secret}",
+  "API_KEY": "{VALID_ENC_STR}",
+  "sops": {{
+    "mac": "{VALID_ENC_MAC}",
+    "age": [{{ "recipient": "{key}" }}]
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+
+    for args in [
+        &["--json", "verify"][..],
+        &["--json", "verify", "--strict"][..],
+    ] {
+        let out = run_seal(repo, args);
+        assert!(
+            !out.status.success(),
+            "duplicate JSON key must fail {args:?}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stdout.contains(shadowed_secret));
+        assert!(!stderr.contains(shadowed_secret));
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["failed"], 1);
+        assert!(
+            report["bundles"][0]["errors"][0]
+                .as_str()
+                .unwrap()
+                .contains("duplicate JSON key")
+        );
+    }
+}

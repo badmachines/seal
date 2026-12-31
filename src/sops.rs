@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::Value as JsonValue;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use zeroize::Zeroizing;
 
 use crate::age_keys::validate_age_recipient;
@@ -182,6 +184,105 @@ fn walk_encrypted_leaves(
     }
 }
 
+struct UniqueJsonValue(JsonValue);
+
+impl<'de> Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueJsonVisitor;
+
+        impl<'de> Visitor<'de> for UniqueJsonVisitor {
+            type Value = UniqueJsonValue;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(JsonValue::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(JsonValue::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(JsonValue::Number(v.into())))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                JsonNumber::from_f64(v)
+                    .map(|num| UniqueJsonValue(JsonValue::Number(num)))
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(JsonValue::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(JsonValue::String(v)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(JsonValue::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(JsonValue::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<UniqueJsonValue>()? {
+                    items.push(item.0);
+                }
+                Ok(UniqueJsonValue(JsonValue::Array(items)))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = JsonMap::new();
+                while let Some((key, value)) = map.next_entry::<String, UniqueJsonValue>()? {
+                    if entries.contains_key(&key) {
+                        return Err(de::Error::custom("duplicate JSON key"));
+                    }
+                    entries.insert(key, value.0);
+                }
+                Ok(UniqueJsonValue(JsonValue::Object(entries)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueJsonVisitor)
+    }
+}
+
+fn parse_unique_json(content: &str, path: &Path) -> Result<JsonValue, SealError> {
+    serde_json::from_str::<UniqueJsonValue>(content)
+        .map(|wrapper| wrapper.0)
+        .map_err(|err| {
+            let label = if err.is_data() && err.to_string().contains("duplicate JSON key") {
+                "duplicate JSON key"
+            } else {
+                "invalid JSON"
+            };
+            SealError::MalformedBundle {
+                path: path.to_path_buf(),
+                reason: format!("{label} (line {}, column {})", err.line(), err.column()),
+            }
+        })
+}
+
 /// Inspects a SOPS JSON or YAML bundle without decrypting it.
 ///
 /// Parse errors intentionally report only structural line/column information
@@ -202,16 +303,7 @@ pub fn inspect_bundle_metadata(path: &Path) -> Result<BundleMetadata, SealError>
     })?;
 
     let root: JsonValue = match format {
-        BundleFormat::Json => {
-            serde_json::from_str(&content).map_err(|err| SealError::MalformedBundle {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "invalid JSON (line {}, column {})",
-                    err.line(),
-                    err.column()
-                ),
-            })?
-        }
+        BundleFormat::Json => parse_unique_json(&content, path)?,
         BundleFormat::Yaml => serde_saphyr::from_str(&content).map_err(|err| {
             let reason = match err.location() {
                 Some(loc) => format!(

@@ -70,7 +70,7 @@ pub(crate) fn contains_secret_marker(raw: &str) -> bool {
 /// only short, single-line, whitespace-free `age1...` tokens free of secret
 /// markers are echoed; everything else is redacted as `"[REDACTED]"`.
 #[must_use]
-fn redact_recipient_for_error(raw: &str) -> String {
+pub(crate) fn redact_recipient_for_error(raw: &str) -> String {
     let is_safe = raw.len() <= MAX_ECHOED_RECIPIENT_LEN
         && raw.starts_with("age1")
         && !raw

@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 
 use zeroize::Zeroizing;
 
-use crate::age_keys::generate_x25519_keypair;
+use crate::age_keys::{
+    generate_x25519_keypair, redact_recipient_for_error, validate_age_recipient,
+};
 use crate::atomic_fs::{AtomicWritePermissions, write_file_atomic};
 use crate::config::{
     AgeKeyResolver, ResolvedAgeKey, SealConfig, UserConfig, default_sops_age_key_file,
@@ -779,13 +781,24 @@ pub fn verify_bundles_with_options(
         &mut missing_required_recipients,
     );
 
-    let stray_files = if options.strict {
-        scan_secrets_dir(&repo, &options.secrets_dir)?
+    let (stray_files, strict_discovered_bundles) = if options.strict {
+        let scan = scan_secrets_dir(&repo, &options.secrets_dir)?;
+        (scan.stray_files, scan.bundles)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
-    let targets = resolve_repo_targets(&repo, explicit_paths)?;
+    let mut targets = resolve_repo_targets(&repo, explicit_paths)?;
+    if explicit_paths.is_empty() && !strict_discovered_bundles.is_empty() {
+        let mut by_rel: BTreeMap<String, RepoBundlePath> = targets
+            .into_iter()
+            .map(|item| (item.rel.clone(), item))
+            .collect();
+        for item in strict_discovered_bundles {
+            by_rel.entry(item.rel.clone()).or_insert(item);
+        }
+        targets = by_rel.into_values().collect();
+    }
 
     let mut checks = Vec::with_capacity(targets.len());
     let mut inspected_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -984,10 +997,12 @@ fn verify_single_bundle(
     }
 }
 
-fn scan_secrets_dir(
-    repo: &RepoRoot,
-    secrets_dir: &Path,
-) -> Result<Vec<StrayFileFinding>, SealError> {
+struct SecretsDirScan {
+    stray_files: Vec<StrayFileFinding>,
+    bundles: Vec<RepoBundlePath>,
+}
+
+fn scan_secrets_dir(repo: &RepoRoot, secrets_dir: &Path) -> Result<SecretsDirScan, SealError> {
     let rel_dir = repo.normalize_rel_path(secrets_dir)?;
     let mut segments = Vec::new();
     for comp in rel_dir.components() {
@@ -1017,19 +1032,30 @@ fn scan_secrets_dir(
         match fs::symlink_metadata(&cursor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Ok(vec![StrayFileFinding {
-                        path: rel_parts.join("/"),
-                        reason: "symlinks are disallowed under secrets dir".to_owned(),
-                    }]);
+                    return Ok(SecretsDirScan {
+                        stray_files: vec![StrayFileFinding {
+                            path: rel_parts.join("/"),
+                            reason: "symlinks are disallowed under secrets dir".to_owned(),
+                        }],
+                        bundles: Vec::new(),
+                    });
                 }
                 if !meta.file_type().is_dir() {
-                    return Ok(vec![StrayFileFinding {
-                        path: rel_parts.join("/"),
-                        reason: "secrets path is not a directory".to_owned(),
-                    }]);
+                    return Ok(SecretsDirScan {
+                        stray_files: vec![StrayFileFinding {
+                            path: rel_parts.join("/"),
+                            reason: "secrets path is not a directory".to_owned(),
+                        }],
+                        bundles: Vec::new(),
+                    });
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(SecretsDirScan {
+                    stray_files: Vec::new(),
+                    bundles: Vec::new(),
+                });
+            }
             Err(source) => {
                 return Err(SealError::Io {
                     context: format!("inspecting {}", cursor.display()),
@@ -1040,16 +1066,22 @@ fn scan_secrets_dir(
     }
 
     let mut findings = Vec::new();
+    let mut bundles = Vec::new();
     let root_rel = segments.join("/");
-    walk_secrets_dir_strict(&cursor, &root_rel, &mut findings)?;
+    walk_secrets_dir_strict(&cursor, &root_rel, &mut findings, &mut bundles)?;
     findings.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(findings)
+    bundles.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(SecretsDirScan {
+        stray_files: findings,
+        bundles,
+    })
 }
 
 fn walk_secrets_dir_strict(
     dir: &Path,
     dir_rel: &str,
     findings: &mut Vec<StrayFileFinding>,
+    bundles: &mut Vec<RepoBundlePath>,
 ) -> Result<(), SealError> {
     let entries = fs::read_dir(dir).map_err(|source| SealError::Io {
         context: format!("reading directory {}", dir.display()),
@@ -1075,15 +1107,22 @@ fn walk_secrets_dir_strict(
                 reason: "symlinks are disallowed under secrets dir".to_owned(),
             });
         } else if file_type.is_dir() {
-            walk_secrets_dir_strict(&path, &rel, findings)?;
+            if name_owned == ".git" {
+                findings.push(StrayFileFinding {
+                    path: rel,
+                    reason: "nested .git directory is disallowed under secrets dir".to_owned(),
+                });
+            } else {
+                walk_secrets_dir_strict(&path, &rel, findings, bundles)?;
+            }
         } else if !file_type.is_file() {
             findings.push(StrayFileFinding {
                 path: rel,
                 reason: "non-regular file under secrets dir".to_owned(),
             });
-        } else if BundleFormat::from_path(&path).is_err()
-            && !ALLOWED_NON_BUNDLE_NAMES.contains(&name_owned.as_str())
-        {
+        } else if BundleFormat::from_path(&path).is_ok() {
+            bundles.push(RepoBundlePath { abs: path, rel });
+        } else if !ALLOWED_NON_BUNDLE_NAMES.contains(&name_owned.as_str()) {
             findings.push(StrayFileFinding {
                 path: rel,
                 reason: "unencrypted or non-SOPS file under secrets dir".to_owned(),
@@ -1166,7 +1205,16 @@ fn format_recipient_drift(expected: &[String], actual: &[String]) -> String {
     let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
     let actual_set: BTreeSet<&str> = actual.iter().map(String::as_str).collect();
     let missing: Vec<&str> = expected_set.difference(&actual_set).copied().collect();
-    let unexpected: Vec<&str> = actual_set.difference(&expected_set).copied().collect();
+    let unexpected: Vec<String> = actual_set
+        .difference(&expected_set)
+        .map(|recipient| {
+            if validate_age_recipient(recipient).is_ok() {
+                (*recipient).to_owned()
+            } else {
+                redact_recipient_for_error(recipient)
+            }
+        })
+        .collect();
 
     let mut parts = Vec::new();
     if !missing.is_empty() {
