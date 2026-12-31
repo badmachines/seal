@@ -346,4 +346,40 @@ pub enum SealError {
         /// Failure details.
         reason: String,
     },
+
+    /// A broker configuration file failed security, syntax, or schema validation.
+    #[error("broker config {path}: {reason}")]
+    BrokerConfig {
+        /// Path to the broker configuration file.
+        path: PathBuf,
+        /// Sanitized validation failure description.
+        reason: String,
+    },
+
+    /// The broker denied a caller, command, bundle, or configuration override.
+    #[error("broker denied: {reason}")]
+    BrokerDenied {
+        /// Human-readable denial reason (never contains secret values).
+        reason: String,
+    },
+
+    /// A broker operation requires root privileges.
+    #[error("{context} requires root privileges (re-run with sudo)")]
+    BrokerNotRoot {
+        /// Operation requiring root.
+        context: String,
+    },
+
+    /// Privilege separation, user resolution, or kernel hardening failed.
+    #[error("broker privilege error ({context}): {reason}")]
+    BrokerPrivilege {
+        /// Operation context.
+        context: String,
+        /// Sanitized failure details.
+        reason: String,
+    },
+
+    /// `seal broker` privilege separation is only supported on Unix platforms.
+    #[error("seal broker is only supported on Unix platforms")]
+    BrokerUnsupportedPlatform,
 }

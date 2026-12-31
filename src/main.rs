@@ -3,6 +3,7 @@
 mod cli;
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,13 +15,22 @@ use clap::{CommandFactory, FromArgMatches};
 use clap_complete::generate;
 use zeroize::Zeroizing;
 
-use cli::{Cli, Commands, InitModeArg};
+use cli::{BrokerAction, Cli, Commands, InitModeArg};
+use seal::broker::privilege::current_process_is_root;
+use seal::broker::{
+    BrokerInitOptions, BrokerInitOutcome, DEFAULT_BROKER_CONFIG_PATH, DEFAULT_BROKER_SEAL_BIN,
+    DEFAULT_BROKER_SUDOERS_PATH, broker_deliver_from_reader, broker_set_key, broker_unset_key,
+    check_broker, exec_bundles, init_broker, list_broker, run_profiles,
+};
 use seal::config::{
     AgeKeyResolver, AgeKeySources, AmbientKeyAvailability, SealConfig, UserConfig,
     expand_age_key_file_path, resolve_user_config_path,
 };
 use seal::error::SealError;
-use seal::exec::{RunTarget, execute};
+use seal::exec::{
+    RunTarget, delegate_broker_write, execute, resolve_seal_broker_binary,
+    should_delegate_to_seal_broker, should_delegate_write_to_seal_broker,
+};
 use seal::model::{
     BundleFormat, InitOutcome, OpItemSegment, OpReference, SecretName, SecretValue, UnsetMode,
     UpdateStatus, UserConfigMode, VersionTag, WriteOutcome,
@@ -31,7 +41,7 @@ use seal::ops::{
     import_from_op, init_user_config, inspect_keys, keygen_to_op, list_bundles, list_profiles,
     prepare_set_target, rekey_bundles, set_secret_prepared, unset_secret, verify_bundles,
 };
-use seal::policy::resolve_bundle_input;
+use seal::policy::{DEFAULT_BROKER_PATH, DEFAULT_POLICY_PATH, resolve_bundle_input};
 use seal::sops::{ProcessSops, SopsRunner};
 use seal::update::{CurlFetcher, UpdateOptions, update_binary};
 
@@ -40,7 +50,16 @@ struct InitCmdArgs<'a> {
     mode: Option<InitModeArg>,
     op_ref: Option<&'a OpReference>,
     key_file: Option<&'a Path>,
+    user: Option<&'a str>,
+    seal_bin: &'a Path,
+    host_key_file: Option<&'a Path>,
+    op_token_file: Option<&'a Path>,
+    repo_roots: &'a [PathBuf],
+    config: &'a Path,
+    sudoers: &'a Path,
+    no_sudoers: bool,
     force: bool,
+    dry_run: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -76,7 +95,7 @@ struct ImportOpCmdArgs<'a> {
 
 enum Invocation {
     Skill,
-    Command(Box<Cli>, Commands),
+    Command(Box<Cli>, Box<Commands>),
 }
 
 fn parse_cli() -> Invocation {
@@ -115,7 +134,7 @@ fn parse_cli() -> Invocation {
         )
         .exit();
     };
-    Invocation::Command(Box::new(cli), command)
+    Invocation::Command(Box::new(cli), Box::new(command))
 }
 
 fn main() -> ExitCode {
@@ -153,20 +172,8 @@ fn dispatch(
     let op = ProcessOp::new(cli.op_bin.clone());
 
     match command {
-        Commands::Init {
-            mode,
-            op_ref,
-            key_file,
-            force,
-        } => {
-            let args = InitCmdArgs {
-                mode: *mode,
-                op_ref: op_ref.as_ref(),
-                key_file: key_file.as_deref(),
-                force: *force,
-            };
-            cmd_init(cli, &sops, &op, args, out, err_out)
-        }
+        Commands::Init { .. } => dispatch_init(cli, command, &sops, &op, out, err_out),
+        Commands::Broker { config, action } => cmd_broker(cli, config, action, out),
         Commands::List { bundles } => cmd_list(cli, *bundles, out),
         Commands::Keys { target } => cmd_keys(cli, target, out),
         Commands::Diff { left, right } => cmd_diff(cli, left, right, out),
@@ -236,6 +243,53 @@ fn dispatch(
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn dispatch_init(
+    cli: &Cli,
+    command: &Commands,
+    sops: &ProcessSops,
+    op: &dyn OpRunner,
+    out: &mut impl Write,
+    err_out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let Commands::Init {
+        mode,
+        op_ref,
+        key_file,
+        user,
+        seal_bin,
+        host_key_file,
+        op_token_file,
+        repo_roots,
+        config,
+        sudoers,
+        no_sudoers,
+        force,
+        dry_run,
+    } = command
+    else {
+        return Err(SealError::Config {
+            context: "dispatching init".to_owned(),
+            reason: "expected init subcommand".to_owned(),
+        });
+    };
+    let args = InitCmdArgs {
+        mode: *mode,
+        op_ref: op_ref.as_ref(),
+        key_file: key_file.as_deref(),
+        user: user.as_deref(),
+        seal_bin,
+        host_key_file: host_key_file.as_deref(),
+        op_token_file: op_token_file.as_deref(),
+        repo_roots,
+        config,
+        sudoers,
+        no_sudoers: *no_sudoers,
+        force: *force,
+        dry_run: *dry_run,
+    };
+    cmd_init(cli, sops, op, args, out, err_out)
 }
 
 fn validate_explicit_key_flags(cli: &Cli) -> Result<(), SealError> {
@@ -366,16 +420,25 @@ fn require_user_config_path(explicit: Option<&Path>) -> Result<PathBuf, SealErro
 
 fn cmd_init(
     cli: &Cli,
-    sops: &dyn SopsRunner,
+    sops: &ProcessSops,
     op: &dyn OpRunner,
     args: InitCmdArgs<'_>,
     out: &mut impl Write,
     err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
+    if args.mode == Some(InitModeArg::Broker) {
+        return cmd_init_broker(cli, args, out);
+    }
+
+    reject_broker_only_init_flags(args)?;
+
     let config_path = require_user_config_path(cli.user_config.as_deref())?;
 
     let outcome = if let Some(mode_arg) = args.mode {
-        let user_mode = UserConfigMode::from(mode_arg);
+        let user_mode = UserConfigMode::try_from(mode_arg).map_err(|()| SealError::Config {
+            context: "validating `seal init` flags".to_owned(),
+            reason: "invalid user config mode".to_owned(),
+        })?;
         let config = build_noninteractive_user_config(user_mode, args.op_ref, args.key_file)?;
         let options = InitOptions {
             force: args.force,
@@ -387,15 +450,16 @@ fn cmd_init(
         if args.op_ref.is_some() || args.key_file.is_some() {
             return Err(SealError::Config {
                 context: "validating `seal init` flags".to_owned(),
-                reason: "--mode <op|file|ambient> is required when passing --op-ref or --key-file"
+                reason: "--mode <op|file|ambient|broker> is required when passing --op-ref or --key-file"
                     .to_owned(),
             });
         }
         if !can_prompt_init(cli) {
             return Err(SealError::Config {
                 context: "running `seal init`".to_owned(),
-                reason: "--mode <op|file|ambient> is required in non-interactive or --json mode"
-                    .to_owned(),
+                reason:
+                    "--mode <op|file|ambient|broker> is required in non-interactive or --json mode"
+                        .to_owned(),
             });
         }
         let mut stdin = io::stdin().lock();
@@ -410,6 +474,323 @@ fn cmd_init(
         write_init_summary(out, &outcome)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn reject_broker_only_init_flags(args: InitCmdArgs<'_>) -> Result<(), SealError> {
+    let used_broker_flag = args.user.is_some()
+        || args.host_key_file.is_some()
+        || args.op_token_file.is_some()
+        || !args.repo_roots.is_empty()
+        || args.no_sudoers
+        || args.dry_run
+        || args.seal_bin != Path::new(DEFAULT_BROKER_SEAL_BIN)
+        || args.config != Path::new(DEFAULT_BROKER_CONFIG_PATH)
+        || args.sudoers != Path::new(DEFAULT_BROKER_SUDOERS_PATH);
+
+    if used_broker_flag {
+        return Err(SealError::Config {
+            context: "validating `seal init` flags".to_owned(),
+            reason: "--user, --seal-bin, --host-key-file, --op-token-file, --repo-root, --config, --sudoers, --no-sudoers, and --dry-run are only valid with --mode broker".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn cmd_init_broker(
+    cli: &Cli,
+    args: InitCmdArgs<'_>,
+    out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    if args.key_file.is_some() {
+        return Err(SealError::Config {
+            context: "validating `seal init --mode broker` flags".to_owned(),
+            reason: "--key-file is for `--mode file`; use --host-key-file with `--mode broker`"
+                .to_owned(),
+        });
+    }
+    let Some(target_user) = args.user else {
+        return Err(SealError::Config {
+            context: "validating `seal init --mode broker` flags".to_owned(),
+            reason: "--user <USER> is required with --mode broker".to_owned(),
+        });
+    };
+
+    let sops_bin = resolve_broker_tool_path(
+        &cli.sops_bin,
+        "sops",
+        &["/usr/local/bin/sops", "/usr/bin/sops"],
+    );
+    let op_bin = if cli.op_bin.is_absolute() {
+        Some(cli.op_bin.clone())
+    } else if args.op_token_file.is_some() || args.op_ref.is_some() {
+        Some(resolve_broker_tool_path(
+            &cli.op_bin,
+            "op",
+            &["/usr/local/bin/op", "/usr/bin/op"],
+        ))
+    } else {
+        None
+    };
+
+    let options = BrokerInitOptions {
+        target_user: target_user.to_owned(),
+        seal_bin: args.seal_bin.to_path_buf(),
+        sops_bin,
+        op_bin,
+        host_key_file: args.host_key_file.map(Path::to_path_buf),
+        op_token_file: args.op_token_file.map(Path::to_path_buf),
+        op_ref: args.op_ref.cloned(),
+        repo_roots: args.repo_roots.to_vec(),
+        config_path: args.config.to_path_buf(),
+        sudoers_path: args.sudoers.to_path_buf(),
+        no_sudoers: args.no_sudoers,
+        force: args.force,
+        dry_run: args.dry_run,
+    };
+
+    let outcome = init_broker(&options)?;
+    if cli.json {
+        write_json(out, &outcome)?;
+    } else {
+        write_broker_init_summary(out, &outcome)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_broker_tool_path(configured: &Path, default_name: &str, candidates: &[&str]) -> PathBuf {
+    if configured.is_absolute() {
+        return configured.to_path_buf();
+    }
+    if configured == Path::new(default_name) {
+        for candidate in candidates {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                return p.to_path_buf();
+            }
+        }
+        return PathBuf::from(candidates[0]);
+    }
+    configured.to_path_buf()
+}
+
+fn write_broker_init_summary(
+    out: &mut impl Write,
+    outcome: &BrokerInitOutcome,
+) -> Result<(), SealError> {
+    let verb = if outcome.dry_run {
+        "dry-run"
+    } else {
+        "initialized"
+    };
+    write_line(
+        out,
+        &format!(
+            "{verb}\t{}\t(mode=broker, user={})",
+            outcome.config_path.display(),
+            outcome.target_user
+        ),
+    )?;
+    write_line(
+        out,
+        &format!("profiles_dir\t{}", outcome.profiles_dir.display()),
+    )?;
+    if let Some(ref sudoers) = outcome.sudoers_path {
+        write_line(out, &format!("sudoers\t{}", sudoers.display()))?;
+    }
+    if let Some(ref preview) = outcome.config_preview {
+        write_line(out, "--- broker.toml ---")?;
+        write_line(out, preview.trim_end())?;
+    }
+    if let Some(ref preview) = outcome.sudoers_preview {
+        write_line(out, "--- sudoers ---")?;
+        write_line(out, preview.trim_end())?;
+    }
+    for step in &outcome.next_steps {
+        write_line(out, &format!("next\t{step}"))?;
+    }
+    Ok(())
+}
+
+fn cmd_broker(
+    cli: &Cli,
+    config_path: &Path,
+    action: &BrokerAction,
+    out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    match action {
+        BrokerAction::Check => cmd_broker_check(cli.json, config_path, out),
+        BrokerAction::List => cmd_broker_list(cli.json, config_path, out),
+        BrokerAction::Run {
+            profiles,
+            only,
+            command,
+        } => {
+            let code = run_profiles(config_path, profiles, only, command)?;
+            Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        BrokerAction::Exec { bundles, command } => {
+            let code = exec_bundles(config_path, bundles, command)?;
+            Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        BrokerAction::Set { bundle, key, raw } => {
+            let value = read_broker_stdin_secret(*raw)?;
+            let outcome = broker_set_key(config_path, bundle, key, &value)?;
+            emit_write_outcome(cli.json, &outcome, out)
+        }
+        BrokerAction::Unset {
+            bundle,
+            key,
+            if_exists,
+        } => {
+            let mode = if *if_exists {
+                UnsetMode::IfExists
+            } else {
+                UnsetMode::RequirePresent
+            };
+            let outcome = broker_unset_key(config_path, bundle, key, mode)?;
+            if cli.json {
+                write_json(out, &outcome)?;
+            } else {
+                let label = if outcome.removed { "removed" } else { "absent" };
+                write_line(out, &format!("{} {}: {label}", outcome.bundle, outcome.key))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        BrokerAction::Deliver => {
+            let stdin = io::stdin().lock();
+            let outcomes = broker_deliver_from_reader(config_path, &cli.repo, stdin)?;
+            if cli.json {
+                write_json(out, &outcomes)?;
+            } else {
+                for entry in outcomes {
+                    write_line(
+                        out,
+                        &format!("{} {}: {}", entry.bundle, entry.key, entry.status),
+                    )?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn cmd_broker_check(
+    as_json: bool,
+    config_path: &Path,
+    out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let report = check_broker(config_path)?;
+    if as_json {
+        write_json(out, &report)?;
+    } else {
+        let status = if report.ok { "ok" } else { "FAIL" };
+        write_line(
+            out,
+            &format!(
+                "{status}\t{}\t(schema={}, user={}, profiles={}, bundles={})",
+                report.config_path.display(),
+                report.schema_version,
+                report.target_user,
+                report.profiles_checked,
+                report.bundles_mode.as_str()
+            ),
+        )?;
+        for err in &report.errors {
+            write_line(out, &format!("  - {err}"))?;
+        }
+    }
+    Ok(if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn cmd_broker_list(
+    as_json: bool,
+    config_path: &Path,
+    out: &mut impl Write,
+) -> Result<ExitCode, SealError> {
+    let report = list_broker(config_path)?;
+    if as_json {
+        write_json(out, &report)?;
+    } else {
+        for p in &report.profiles {
+            let company = p.company.as_deref().unwrap_or("-");
+            write_line(
+                out,
+                &format!(
+                    "{}\t{}\t{}\t({} rules)",
+                    p.name, company, p.target_user, p.allowed_commands
+                ),
+            )?;
+        }
+        if report.bundles_mode.is_enabled() {
+            let roots: Vec<String> = report
+                .bundles_allowed_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect();
+            write_line(
+                out,
+                &format!(
+                    "bundles-exec\t{}\t{}",
+                    report.bundles_mode.as_str(),
+                    roots.join(",")
+                ),
+            )?;
+        } else {
+            write_line(out, "bundles-exec\tdisabled")?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_broker_stdin_secret(raw: bool) -> Result<SecretValue, SealError> {
+    let mut buf = Zeroizing::new(String::new());
+    io::stdin()
+        .lock()
+        .read_to_string(&mut buf)
+        .map_err(|source| SealError::Io {
+            context: "reading secret value from stdin".to_owned(),
+            source,
+        })?;
+    if !raw {
+        while buf.ends_with(['\n', '\r']) {
+            buf.pop();
+        }
+    }
+    let owned = std::mem::take(&mut *buf);
+    SecretValue::try_new(owned)
+}
+
+fn broker_write_delegate_binary(cli: &Cli) -> Option<PathBuf> {
+    let has_explicit_local_key =
+        cli.age_key_file.is_some() || cli.age_key_op_ref.is_some() || cli.user_config.is_some();
+    should_delegate_write_to_seal_broker(
+        Path::new(DEFAULT_BROKER_CONFIG_PATH),
+        current_process_is_root(),
+        has_explicit_local_key,
+        env::vars_os(),
+    )
+    .then(|| {
+        resolve_seal_broker_binary(
+            env::current_exe().ok().as_deref(),
+            Path::new(DEFAULT_BROKER_SEAL_BIN),
+        )
+    })
+}
+
+fn resolve_abs_write_bundle(repo: &Path, bundle: &Path) -> Result<PathBuf, SealError> {
+    let candidate = if bundle.is_absolute() {
+        bundle.to_path_buf()
+    } else {
+        repo.join(bundle)
+    };
+    std::path::absolute(&candidate).map_err(|source| SealError::Io {
+        context: format!("resolving bundle path {}", candidate.display()),
+        source,
+    })
 }
 
 fn build_noninteractive_user_config(
@@ -655,6 +1036,33 @@ fn cmd_set(
     out: &mut impl Write,
     err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
+    if let Some(seal_bin) = broker_write_delegate_binary(cli) {
+        let abs_bundle = resolve_abs_write_bundle(&cli.repo, args.bundle)?;
+        let value = read_secret_input(
+            args.value_file,
+            args.stdin,
+            args.raw,
+            args.key.as_str(),
+            err_out,
+        )?;
+        let mut broker_args = vec![
+            OsString::from("set"),
+            abs_bundle.into_os_string(),
+            OsString::from(args.key.as_str()),
+            OsString::from("--raw"),
+        ];
+        if cli.json {
+            broker_args.push(OsString::from("--json"));
+        }
+        let code = delegate_broker_write(
+            &seal_bin,
+            &broker_args,
+            None,
+            Some(value.expose().as_bytes()),
+        )?;
+        return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+    }
+
     // Never read an interactive init prompt from stdin when `--stdin` is active,
     // even inside a PTY, so secret payload bytes are never consumed as prompt input.
     let allow_prompt = can_prompt_init(cli) && !args.stdin;
@@ -680,6 +1088,23 @@ fn cmd_unset(
     out: &mut impl Write,
     err_out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
+    if let Some(seal_bin) = broker_write_delegate_binary(cli) {
+        let abs_bundle = resolve_abs_write_bundle(&cli.repo, args.bundle)?;
+        let mut broker_args = vec![
+            OsString::from("unset"),
+            abs_bundle.into_os_string(),
+            OsString::from(args.key.as_str()),
+        ];
+        if args.if_exists {
+            broker_args.push(OsString::from("--if-exists"));
+        }
+        if cli.json {
+            broker_args.push(OsString::from("--json"));
+        }
+        let code = delegate_broker_write(&seal_bin, &broker_args, None, None)?;
+        return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+    }
+
     let mode = if args.if_exists {
         UnsetMode::IfExists
     } else {
@@ -725,6 +1150,28 @@ fn cmd_deliver(
     op: &ProcessOp,
     out: &mut impl Write,
 ) -> Result<ExitCode, SealError> {
+    if let Some(seal_bin) = broker_write_delegate_binary(cli) {
+        let mut payload = Zeroizing::new(Vec::new());
+        io::stdin()
+            .lock()
+            .read_to_end(&mut payload)
+            .map_err(|source| SealError::Io {
+                context: "reading deliveries payload from stdin".to_owned(),
+                source,
+            })?;
+        let canon_repo = fs::canonicalize(&cli.repo).map_err(|source| SealError::Io {
+            context: format!("resolving repository root {}", cli.repo.display()),
+            source,
+        })?;
+        let mut broker_args = vec![OsString::from("deliver")];
+        if cli.json {
+            broker_args.push(OsString::from("--json"));
+        }
+        let code =
+            delegate_broker_write(&seal_bin, &broker_args, Some(&canon_repo), Some(&payload))?;
+        return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
+    }
+
     // `deliver` always reads secret JSON from stdin and therefore never reads
     // interactive prompts from stdin.
     let keys = build_key_resolver(cli, op, None)?;
@@ -1048,21 +1495,47 @@ fn cmd_run(
     let code = if let Some(target) = args.target
         && !is_positional_bundle_target(target)
     {
-        if !args.only.is_empty() {
-            return Err(SealError::Config {
-                context: "validating `seal run` flags".to_owned(),
-                reason: "--only is only supported for local bundle paths, not host broker profiles"
-                    .to_owned(),
-            });
+        let use_legacy_override = cli.policy != Path::new(DEFAULT_POLICY_PATH)
+            || cli.broker != Path::new(DEFAULT_BROKER_PATH);
+        let broker_cfg = Path::new(DEFAULT_BROKER_CONFIG_PATH);
+        let is_root = current_process_is_root();
+        let has_seal_broker_cfg = !use_legacy_override
+            && fs::symlink_metadata(broker_cfg)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+
+        if has_seal_broker_cfg && is_root {
+            run_profiles(broker_cfg, target, args.only, args.command)?
+        } else if !use_legacy_override && should_delegate_to_seal_broker(broker_cfg, is_root) {
+            let seal_bin = resolve_seal_broker_binary(
+                env::current_exe().ok().as_deref(),
+                Path::new(DEFAULT_BROKER_SEAL_BIN),
+            );
+            execute(
+                RunTarget::SealBroker {
+                    seal_binary: &seal_bin,
+                    profiles_csv: target,
+                    only: args.only,
+                },
+                args.command,
+            )?
+        } else {
+            if !args.only.is_empty() {
+                return Err(SealError::Config {
+                    context: "validating `seal run` flags".to_owned(),
+                    reason:
+                        "--only is only supported for local bundle paths or seal broker profiles"
+                            .to_owned(),
+                });
+            }
+            execute(
+                RunTarget::Broker {
+                    policy_path: &cli.policy,
+                    broker_path: &cli.broker,
+                    profiles_csv: target,
+                },
+                args.command,
+            )?
         }
-        execute(
-            RunTarget::Broker {
-                policy_path: &cli.policy,
-                broker_path: &cli.broker,
-                profiles_csv: target,
-            },
-            args.command,
-        )?
     } else {
         let resolved_bundles: Vec<PathBuf> = if let Some(target) = args.target {
             vec![resolve_bundle_input(Path::new(target), &cli.repo)?]
