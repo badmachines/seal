@@ -11,9 +11,18 @@ tracks you need:
 
 | Track | Scope | Self-hosted servers required? |
 |---|---|---|
-| **Track A** | Repository secrets (`SOPS` + `age` + `seal` + `.sops.yaml` + `.seal.toml` + `mise.toml` + recipient/encryption validator) | No |
-| **Track A + B** | Repo + GitHub Actions CI (`sops-verify.yml` PR gate + `infra-apply.yml` protected-Environment apply with immutable plan SHA) | No |
-| **Track A + B + C** | Repo + CI + Hardened Linux hosts / agent workboxes + Tailscale SSH (`ops` vs `dev` cutover, Tailscale ACLs + `tofu test`, built-in `seal broker`, and Track C+ local credential-injecting `mcp-proxy`) | Yes |
+| **Track A** | Repository secrets (`seal init --mode repo` → `.sops.yaml` + `.seal.toml` + `mise.toml` + built-in `seal verify --strict`) | No |
+| **Track A + B** | Repo + GitHub Actions CI (6-line `reusable-verify.yml@v0.8.0` PR gate + `reusable-infra-apply.yml@v0.8.0` protected-Environment apply with immutable plan SHA) | No |
+| **Track A + B + C** | Repo + CI + Hardened Linux hosts / agent workboxes + Tailscale SSH (`modules/tofu-tailscale-ops-ssh?ref=v0.8.0`, `ops` vs `dev` cutover, `sudo seal init --mode broker --user dev`, and Track C+ local credential-injecting `mcp-proxy`) | Yes |
+
+### 4-Step N-Client Workflow (Zero Copy-Paste)
+
+Roll out any new repository or client organization with versioned primitives pinned to a release tag:
+
+1. **Bootstrap the repo in one command:** `seal init --mode repo`
+2. **Enable the zero-secret PR gate (6 lines):** `uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0`
+3. **Adopt Tailscale `ops`/`dev` SSH policy (10 lines):** `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"`
+4. **Bootstrap hardened Linux hosts in one command:** `sudo seal init --mode broker --user dev`
 
 Read [architecture.md](architecture.md) for the full threat model, key
 hierarchy rationale, Secure Enclave (`age1tag1...`) details, and broker design.
@@ -30,8 +39,8 @@ out-of-band:
 |---|---|---|
 | **Encrypted secrets** | `secrets/**/*.sops.{json,yaml,yml}` (AES-256-GCM encrypted values + MAC) | — |
 | **Encryption policy** | `.sops.yaml` (public `age` recipients & path rules), `.seal.toml` (non-secret `op://` refs & parity pairs), `mise.toml` (pinned tools) | — |
-| **CI & verification** | `.github/workflows/sops-verify.yml`, `.github/workflows/infra-apply.yml`, `scripts/verify-sops-recipients.py` | — |
-| **Host & network policy** *(Track C)* | `tofu-tailscale/ops-ssh-acl.tf`, `ops-ssh-acl.tftest.hcl`, Ansible roles, `/etc/seal/broker.toml` schema & Track C+ `mcp-proxy` units | — |
+| **CI & verification** | Thin `.github/workflows/sops-verify.yml` & `infra-apply.yml` callers referencing `badmachines/seal/.github/workflows/reusable-*.yml@v0.8.0` | — |
+| **Host & network policy** *(Track C)* | `tofu-tailscale/main.tf` sourcing `modules/tofu-tailscale-ops-ssh?ref=v0.8.0`, Ansible roles, `/etc/seal/broker.toml` schema & Track C+ `mcp-proxy` units | — |
 | **1. 1Password vaults** | Only non-secret `op://<VAULT>/<ITEM>/private key` references | **`<VAULT_TIER0>`** (human-only, Touch ID / interactive; holds `&recovery` and optional `&tier0`) and **`<VAULT_OPS>`** (holds `&ops` / `&ci_staging` / `&ci_prod`) |
 | **2. Optional headless SA token** | — | Scoped read-only 1Password Service Account token (`OP_SERVICE_ACCOUNT_TOKEN`) granted read-only access to **`<VAULT_OPS>` ONLY** — stored in protected GitHub Environments (Track B) and/or `0400 root:root` on a controller host (Track C). **Never** granted access to `<VAULT_TIER0>`. |
 | **3. Optional MacBook Secure Enclave key** | Only its public `age1tag1...` recipient in `.sops.yaml` | Non-exportable hardware private key inside macOS Secure Enclave (`age-plugin-se --recipient-type=tag`), **always paired** with the 1Password `&recovery` key for instant laptop replacement. |
@@ -44,9 +53,8 @@ out-of-band:
 ## Placeholder Glossary
 
 Replace every placeholder below before committing templates into a target repo.
-Deliberate angle-bracket placeholders fail `seal verify` and
-`verify-sops-recipients.py` closed so an unedited template can never slip into
-production.
+Deliberate angle-bracket placeholders fail `seal verify --strict` closed so an
+unedited template can never slip into production.
 
 | Placeholder | Replace With | Example Shape |
 |---|---|---|
@@ -127,20 +135,25 @@ private keys or service account tokens into chat, issues, or Git):
   - For **Track C** (optional controller host): place the token out-of-band at `/etc/seal/op-sa-token` (`0400 root:root`).
 - [ ] **Provide only the public keys (`age1...`, `age1tag1...`) and non-secret `op://` references** back to the agent.
 
-### Step 2 — Apply Track A (Repository Templates)
+### Step 2 — Apply Track A (1-Command Repo Bootstrap)
 
-Copy the files from [`blueprint/repo/`](repo/) into the target repository root:
+Generate `.sops.yaml`, `.seal.toml`, `mise.toml`, `.github/workflows/sops-verify.yml`,
+and `secrets/.gitkeep` atomically in a single command (pass `--dry-run` first to
+preview, or reference [`blueprint/repo/`](repo/) directly):
 
-- [ ] [`repo/.sops.yaml`](repo/.sops.yaml) → `.sops.yaml`
-  - Substitute `&recovery`, optional `&tier0_se`, `&ops`, `&ci_staging`, `&ci_prod` with the real public keys from Step 1.
-  - If not using macOS Secure Enclave, remove `&tier0_se` / `*tier0_se` from `.sops.yaml`.
-  - Keep the Tier-0 creation rule separate from Ops/CI rules and keep the catch-all rule human-only (fail-closed).
-- [ ] [`repo/.seal.toml`](repo/.seal.toml) → `.seal.toml`
-  - Keep top-level `parity = [...]` **above** all `[[keys]]` tables (TOML ordering requirement).
-  - Substitute `<VAULT_TIER0>`, `<VAULT_OPS>`, and item names/IDs with canonical `op://` refs from `seal keygen`.
-- [ ] [`repo/mise.toml`](repo/mise.toml) → `mise.toml` (or merge `[tools]` into an existing `mise.toml`).
-- [ ] [`repo/scripts/verify-sops-recipients.py`](repo/scripts/verify-sops-recipients.py) → `scripts/verify-sops-recipients.py` (`chmod +x`).
-- [ ] [`repo/scripts/test_verify_sops_recipients.py`](repo/scripts/test_verify_sops_recipients.py) → `scripts/test_verify_sops_recipients.py`.
+```sh
+seal init --mode repo \
+  --envs staging,prod \
+  --recovery-key "age1<58-char-bech32-recovery-public-key>" \
+  --tier0-se-key "age1tag1<59-char-bech32-secure-enclave-tag-key>" \
+  --ops-key "age1<58-char-bech32-ops-public-key>" \
+  --vault-tier0 "<VAULT_TIER0>" \
+  --vault-ops "<VAULT_OPS>"
+```
+
+- [ ] Review generated `.sops.yaml` (or adapt [`repo/.sops.yaml`](repo/.sops.yaml)): keep Tier-0 human-only and catch-all rules fail-closed.
+- [ ] Review generated `.seal.toml` (or adapt [`repo/.seal.toml`](repo/.seal.toml)): keep top-level `parity = [...]` **above** all `[[keys]]` tables.
+- [ ] Review generated `mise.toml` (or merge [`repo/mise.toml`](repo/mise.toml)) pinning `github:badmachines/seal` (`0.8.0`).
 - [ ] Initialize operator workstation preferences (non-secret `~/.config/seal/config.toml`):
   ```sh
   seal init --mode op
@@ -151,25 +164,26 @@ Copy the files from [`blueprint/repo/`](repo/) into the target repository root:
   seal import-op secrets/prod/app.sops.json API_TOKEN "op://<VAULT_OPS>/app-prod/api-token"
   ```
 
-### Step 3 — Apply Track B (GitHub Actions CI)
+### Step 3 — Apply Track B (Reusable GitHub Actions CI)
 
-Copy the workflows from [`blueprint/github-actions/`](github-actions/) into `.github/workflows/`:
+Point `.github/workflows/` at the versioned reusable workflows in `badmachines/seal`:
 
-- [ ] [`github-actions/sops-verify.yml`](github-actions/sops-verify.yml) → `.github/workflows/sops-verify.yml`
-  - Runs on every PR and push to `main` with `contents: read` and **zero secrets**.
-  - Runs `seal verify --json`, `scripts/verify-sops-recipients.py`, and `gitleaks`.
+- [ ] [`github-actions/sops-verify.yml`](github-actions/sops-verify.yml) → `.github/workflows/sops-verify.yml` (already generated by `seal init --mode repo` unless `--no-ci` was passed)
+  - Calls `badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0` in 6 lines with `contents: read` and **zero secrets**.
+  - Runs checksum-verified `seal verify --strict --json` (stray-file/symlink scan, 100% nested encrypted-leaf check, MAC, recipients, `.seal.toml` parity) and checksum-verified `gitleaks`.
 - [ ] [`github-actions/infra-apply.yml`](github-actions/infra-apply.yml) → `.github/workflows/infra-apply.yml`
+  - Calls `badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0` for `plan` and `apply`.
   - Configure GitHub Environments (`<PROJECT>-staging`, `<PROJECT>-prod`) with **Deployment branches: `main` only** and **Required Reviewers** on production.
-  - Set `OP_SERVICE_ACCOUNT_TOKEN` inside those protected Environments (never repo-wide).
-  - Verify immutable plan SHA-256 parity between `plan` and `apply`.
-  - Confirm `seal run <bundle> -- <tofu|ansible>` strips `OP_*`/`SOPS_*`/`AGE_*`/`SEAL_*` before executing the child process.
+  - Set `OP_SERVICE_ACCOUNT_TOKEN` (and optional `PLAN_ENCRYPTION_PASSPHRASE`) inside those protected Environments (never repo-wide).
+  - Verifies `seal verify --strict` before decrypting, verifies immutable `plan_sha256` on `apply`, and strips `OP_*`/`SOPS_*`/`AGE_*`/`SEAL_*` before exec'ing `tofu`.
 
 ### Step 4 — Apply Track C (Hardened Linux Hosts, `seal broker` & Track C+ `mcp-proxy`)
 
 Only when managing self-hosted Linux servers, controllers, or AI agent workboxes:
 
-- [ ] **Tailscale SSH ACLs:** Adapt [`tofu-tailscale/ops-ssh-acl.tf`](tofu-tailscale/ops-ssh-acl.tf) and [`tofu-tailscale/ops-ssh-acl.tftest.hcl`](tofu-tailscale/ops-ssh-acl.tftest.hcl).
-  - Run `tofu test` to assert `group:admin -> ops`, `tag:controller -> ops@workbox`, zero `root` SSH anywhere, and zero `tag:controller -> ops@controller` or `workbox -> controller` paths.
+- [ ] **Tailscale SSH ACLs (10-line versioned module caller):** Adapt [`tofu-tailscale/main.tf`](tofu-tailscale/main.tf) sourcing [`modules/tofu-tailscale-ops-ssh`](../modules/tofu-tailscale-ops-ssh/README.md) (`?ref=v0.8.0`).
+  - Supports both persistent-controller fleets (`controller_tag = "tag:controller"`) and CI-only orgs (`controller_tag = null`, default), plus standalone (`manage_acl = true`) or composition (`manage_acl = false`) modes.
+  - Module offline `tofu test` asserts `group:admin -> ops`, `tag:controller -> ops@workbox`, zero `root` SSH anywhere, and zero `tag:controller -> ops@controller` or lateral workbox paths.
 - [ ] **1-Command Linux Host Broker Bootstrap (zero custom Ruby/shell scripts):**
   Install the static `seal` binary at `/usr/local/bin/seal` (`0755 root:root`), then bootstrap `/etc/seal/broker.toml`, `/etc/seal/profiles`, and a `visudo -cf`-validated `/etc/sudoers.d/90-seal-broker` in one command:
   ```sh
@@ -251,27 +265,19 @@ Run every gate below before opening a PR or declaring adoption complete:
   ```sh
   seal check --json
   ```
-- [ ] **Zero-decryption bundle, MAC, recipient & `.seal.toml` parity check:**
+- [ ] **Zero-decryption strict bundle, MAC, stray-file, 100%-leaf, recipient & `.seal.toml` parity check:**
   ```sh
-  seal verify --json
-  ```
-- [ ] **Standalone strict recipient & 100% encrypted-leaf validator:**
-  ```sh
-  python3 scripts/verify-sops-recipients.py \
-    --repo . \
-    --mandatory-recipient "age1<58-char-bech32-recovery-public-key>"
-  ```
-- [ ] **Validator unit tests:**
-  ```sh
-  python3 -m unittest discover -s scripts -p 'test_verify_sops_recipients.py' -v
+  seal verify --strict --secrets-dir secrets \
+    --require-recipient "age1<58-char-bech32-recovery-public-key>" \
+    --json
   ```
 - [ ] **Secret leak scan across commits:**
   ```sh
   gitleaks git --no-banner --redact --log-opts="origin/main..HEAD" .
   ```
-- [ ] *(Track C only)* **Tailscale SSH ACL offline policy tests:**
+- [ ] *(Track C only)* **Tailscale SSH ACL plan & module tests:**
   ```sh
-  tofu -chdir=tofu/tailscale test
+  tofu -chdir=tofu/tailscale plan
   ```
 - [ ] *(Track C only)* **Host broker negative test (must deny secret dumping and `dev` access to root-only MCP profiles):**
   ```sh
@@ -287,22 +293,24 @@ Run every gate below before opening a PR or declaring adoption complete:
 ## Directory Map
 
 ```text
+.github/workflows/
+├── reusable-verify.yml                            # Versioned workflow_call PR gate (seal verify --strict + gitleaks)
+└── reusable-infra-apply.yml                       # Versioned workflow_call protected-Env OpenTofu plan/apply
+
+modules/tofu-tailscale-ops-ssh/                    # Versioned OpenTofu module (?ref=v0.8.0) + offline tofu test suite
+
 blueprint/
 ├── README.md                                      # This agent-executable adoption playbook
 ├── architecture.md                                # Threat model, key hierarchy, SE age1tag1, broker & SO_PEERCRED design
 ├── repo/
-│   ├── .sops.yaml                                 # Anchored multi-tier SOPS creation rules
+│   ├── .sops.yaml                                 # Anchored multi-tier SOPS creation rules (or generate via `seal init --mode repo`)
 │   ├── .seal.toml                                 # Per-path 1Password key mapping + cross-env parity
-│   ├── mise.toml                                  # Pinned seal, sops, age, 1password-cli, gitleaks
-│   └── scripts/
-│       ├── verify-sops-recipients.py              # Standalone SOPS recipient, MAC & 100%-leaf validator
-│       └── test_verify_sops_recipients.py         # Unit test suite for verify-sops-recipients.py
+│   └── mise.toml                                  # Pinned seal (0.8.0), sops, age, 1password-cli, gitleaks
 ├── github-actions/
-│   ├── sops-verify.yml                            # Zero-secret PR gate (seal verify + recipient check + gitleaks)
-│   └── infra-apply.yml                            # Protected-Environment apply with immutable plan SHA
+│   ├── sops-verify.yml                            # Thin caller -> badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0
+│   └── infra-apply.yml                            # Thin caller -> badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0
 ├── tofu-tailscale/
-│   ├── ops-ssh-acl.tf                             # Declarative Tailscale SSH ACL (ops vs root isolation)
-│   └── ops-ssh-acl.tftest.hcl                     # Offline mock_provider tofu test assertions
+│   └── main.tf                                    # Thin caller -> modules/tofu-tailscale-ops-ssh?ref=v0.8.0
 └── ansible/
     ├── ops-admin-cutover.md                       # 4-stage zero-lockout dev -> ops admin separation runbook
     ├── broker.toml.example                        # schema_version = 1 /etc/seal/broker.toml (mcp-proxy, dev & controller)

@@ -1,0 +1,209 @@
+name: Reusable SOPS & Secret Hygiene Verify
+
+on:
+  workflow_call:
+    inputs:
+      seal_version:
+        description: Pinned badmachines/seal release tag (e.g. v0.8.0)
+        required: false
+        type: string
+        default: v0.8.0
+      strict:
+        description: Enable strict stray-file, symlink, and 100%-encrypted-leaf checks
+        required: false
+        type: boolean
+        default: true
+      secrets_dir:
+        description: Repository-relative directory scanned for stray files in strict mode
+        required: false
+        type: string
+        default: secrets
+      require_recipients:
+        description: Optional comma-separated public age recipients required on every rule and bundle
+        required: false
+        type: string
+        default: ""
+      run_gitleaks:
+        description: Run checksum-verified gitleaks across PR commits or repository history
+        required: false
+        type: boolean
+        default: true
+      gitleaks_version:
+        description: Pinned gitleaks release version without leading v (e.g. 8.30.1)
+        required: false
+        type: string
+        default: 8.30.1
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify SOPS Bundles & Secret Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ !inputs.run_gitleaks && 1 || 0 }}
+
+      - name: Validate workflow inputs
+        shell: bash
+        env:
+          SEAL_VERSION: ${{ inputs.seal_version }}
+          SECRETS_DIR: ${{ inputs.secrets_dir }}
+          GITLEAKS_VERSION: ${{ inputs.gitleaks_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${SEAL_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid seal_version (expected ^v[0-9]+.[0-9]+.[0-9]+$): ${SEAL_VERSION}" >&2
+            exit 1
+          fi
+          if [[ ! "${GITLEAKS_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid gitleaks_version (expected ^[0-9]+.[0-9]+.[0-9]+$): ${GITLEAKS_VERSION}" >&2
+            exit 1
+          fi
+          if [[ -z "${SECRETS_DIR}" || "${SECRETS_DIR}" == /* || "${SECRETS_DIR}" == -* || "/${SECRETS_DIR}/" == *"/../"* ]]; then
+            echo "Invalid secrets_dir (must be a safe repo-relative path): ${SECRETS_DIR}" >&2
+            exit 1
+          fi
+
+      - name: Install checksum-verified seal
+        shell: bash
+        env:
+          SEAL_VERSION: ${{ inputs.seal_version }}
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "${arch}" in
+            x86_64|amd64) target="x86_64-unknown-linux-musl" ;;
+            aarch64|arm64) target="aarch64-unknown-linux-musl" ;;
+            *) echo "Unsupported Linux runner architecture: ${arch}" >&2; exit 1 ;;
+          esac
+
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+
+          base_url="https://github.com/badmachines/seal/releases/download/${SEAL_VERSION}"
+          archive="seal-${SEAL_VERSION}-${target}.tar.gz"
+
+          curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"
+          curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/${archive}" -o "${tmpdir}/${archive}"
+
+          expected="$(
+            awk -v f="${archive}" '
+              {
+                gsub(/\r$/, "", $0)
+                name = $2
+                sub(/^\*/, "", name)
+                if (name == f) {
+                  print $1
+                  exit
+                }
+              }
+            ' "${tmpdir}/SHA256SUMS.txt"
+          )"
+          if [[ -z "${expected}" ]]; then
+            echo "Checksum entry missing for ${archive} in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "${expected}" "${tmpdir}/${archive}" | sha256sum -c -
+
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}"
+          mkdir -p "${HOME}/.local/bin"
+          install -m 0755 "${tmpdir}/seal-${SEAL_VERSION}-${target}/seal" "${HOME}/.local/bin/seal"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify SOPS bundles and .seal.toml parity
+        shell: bash
+        env:
+          STRICT_MODE: ${{ inputs.strict }}
+          SECRETS_DIR: ${{ inputs.secrets_dir }}
+          REQUIRE_RECIPIENTS: ${{ inputs.require_recipients }}
+        run: |
+          set -euo pipefail
+          seal --version
+
+          args=(verify --json --secrets-dir "${SECRETS_DIR}")
+          if [[ "${STRICT_MODE}" == "true" ]]; then
+            args+=(--strict)
+          fi
+
+          if [[ -n "${REQUIRE_RECIPIENTS}" ]]; then
+            normalized="${REQUIRE_RECIPIENTS//$'\n'/,}"
+            IFS=',' read -r -a raw_recipients <<< "${normalized}"
+            recipient_count=0
+            for item in "${raw_recipients[@]}"; do
+              trimmed="${item#"${item%%[![:space:]]*}"}"
+              trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+              if [[ -z "${trimmed}" ]]; then
+                continue
+              fi
+              if [[ "${trimmed}" == -* ]]; then
+                echo "Invalid recipient entry in require_recipients: must not start with '-'" >&2
+                exit 1
+              fi
+              args+=(--require-recipient "${trimmed}")
+              recipient_count=$((recipient_count + 1))
+            done
+            if [[ "${recipient_count}" -eq 0 ]]; then
+              echo "Invalid require_recipients: non-empty input yielded zero recipients" >&2
+              exit 1
+            fi
+          fi
+
+          seal "${args[@]}"
+
+      - name: Install gitleaks and scan commits for plaintext leaks
+        if: ${{ inputs.run_gitleaks }}
+        shell: bash
+        env:
+          GITLEAKS_VERSION: ${{ inputs.gitleaks_version }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "${arch}" in
+            x86_64|amd64) gl_arch="x64" ;;
+            aarch64|arm64) gl_arch="arm64" ;;
+            *) echo "Unsupported Linux runner architecture: ${arch}" >&2; exit 1 ;;
+          esac
+
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+
+          base_url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_${gl_arch}.tar.gz"
+          sums="gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+
+          curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/${sums}" -o "${tmpdir}/${sums}"
+          curl -fsSL --proto '=https' --tlsv1.2 "${base_url}/${archive}" -o "${tmpdir}/${archive}"
+
+          expected="$(
+            awk -v f="${archive}" '
+              {
+                gsub(/\r$/, "", $0)
+                name = $2
+                sub(/^\*/, "", name)
+                if (name == f) {
+                  print $1
+                  exit
+                }
+              }
+            ' "${tmpdir}/${sums}"
+          )"
+          if [[ -z "${expected}" ]]; then
+            echo "Checksum entry missing for ${archive} in ${sums}" >&2
+            exit 1
+          fi
+          printf '%s  %s\n' "${expected}" "${tmpdir}/${archive}" | sha256sum -c -
+
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" gitleaks
+          chmod 0755 "${tmpdir}/gitleaks"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" && "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ && "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            "${tmpdir}/gitleaks" git --no-banner --redact --log-opts="${PR_BASE_SHA}..${PR_HEAD_SHA}" .
+          else
+            "${tmpdir}/gitleaks" git --no-banner --redact .
+          fi

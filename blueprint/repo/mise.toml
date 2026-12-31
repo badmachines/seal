@@ -2,7 +2,7 @@
 # Install tools locally with: `mise install`
 
 [tools]
-"github:badmachines/seal" = "0.7.0"
+"github:badmachines/seal" = "0.8.0"
 sops = "3.13.3"
 age = "1.4.0"
 "1password-cli" = "2.44.0"

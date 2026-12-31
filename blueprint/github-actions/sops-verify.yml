@@ -1,13 +1,6 @@
 # Drop-in GitHub Actions PR gate (`seal` blueprint — Track B).
-#
-# Runs with `contents: read` and ZERO secrets so it is safe on untrusted PRs.
-# Verifies:
-#   1. `seal verify --json` (SOPS encryption, MAC, `.sops.yaml` recipients, `.seal.toml` parity)
-#   2. `scripts/verify-sops-recipients.py` (standalone strict recipient & 100%-leaf check)
-#   3. `gitleaks` (catches accidental plaintext secrets across commits)
-#
-# Replace `<58-char-bech32-recovery-public-key>` below if you want to enforce
-# a mandatory master recovery recipient on every creation rule in CI.
+# Runs with `contents: read` and ZERO secrets (safe on untrusted PRs).
+# Optional: pass `require_recipients` to enforce a master recovery key on every rule/bundle.
 
 name: SOPS Verify
 
@@ -19,70 +12,10 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: sops-verify-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  SEAL_VERSION: v0.7.0
-  GITLEAKS_VERSION: "8.30.1"
-
 jobs:
-  verify-secrets:
-    name: Verify SOPS Bundles & Secret Hygiene
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          # Full history enables gitleaks commit-range scanning on PRs.
-          fetch-depth: 0
-
-      - name: Install checksum-verified seal
-        run: |
-          set -euo pipefail
-          curl -fsSL --proto '=https' --tlsv1.2 \
-            "https://raw.githubusercontent.com/badmachines/seal/${SEAL_VERSION}/install.sh" \
-            | SEAL_VERSION="${SEAL_VERSION}" SEAL_INSTALL_DIR="${HOME}/.local/bin" sh
-          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
-
-      - name: Verify SOPS bundles and .seal.toml parity with seal
-        run: |
-          set -euo pipefail
-          seal --version
-          seal verify --json
-
-      - name: Run standalone recipient, MAC & encrypted-leaf validator
-        run: |
-          set -euo pipefail
-          python3 -c 'import yaml' 2>/dev/null \
-            || python3 -m pip install --quiet --user pyyaml
-          python3 -m unittest discover -s scripts -p 'test_verify_sops_recipients.py' -v
-          # Optional: add `--mandatory-recipient "age1<58-char-bech32-recovery-public-key>"`
-          # to require your master recovery key on every `.sops.yaml` rule.
-          python3 scripts/verify-sops-recipients.py --repo . --secrets-dir secrets
-
-      - name: Install gitleaks and scan commits for plaintext leaks
-        run: |
-          set -euo pipefail
-          GITLEAKS_TAR="/tmp/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          GITLEAKS_SUMS="/tmp/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
-          curl -fsSL --proto '=https' --tlsv1.2 \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-            -o "${GITLEAKS_TAR}"
-          curl -fsSL --proto '=https' --tlsv1.2 \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" \
-            -o "${GITLEAKS_SUMS}"
-          (
-            cd /tmp
-            grep "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz$" "${GITLEAKS_SUMS}" | sha256sum -c -
-          )
-          tar -xzf "${GITLEAKS_TAR}" -C /tmp gitleaks
-          install -m 0755 /tmp/gitleaks "${HOME}/.local/bin/gitleaks"
-
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            gitleaks git --no-banner --redact \
-              --log-opts="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" .
-          else
-            gitleaks git --no-banner --redact .
-          fi
+  verify:
+    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0
+    with:
+      strict: true
+      secrets_dir: secrets
+      run_gitleaks: true

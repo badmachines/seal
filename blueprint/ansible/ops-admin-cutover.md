@@ -72,9 +72,9 @@ This stage is strictly additive; `dev` retains its existing access throughout.
 
 ## Stage 2 — Extend Tailscale SSH ACL & Break-Glass Grants (Additive)
 
-1. Apply [`../tofu-tailscale/ops-ssh-acl.tf`](../tofu-tailscale/ops-ssh-acl.tf)
-   after passing `tofu test` against
-   [`../tofu-tailscale/ops-ssh-acl.tftest.hcl`](../tofu-tailscale/ops-ssh-acl.tftest.hcl).
+1. Apply [`../tofu-tailscale/main.tf`](../tofu-tailscale/main.tf) (which sources
+   the versioned [`modules/tofu-tailscale-ops-ssh`](../../modules/tofu-tailscale-ops-ssh/README.md)
+   module, pre-verified by its offline `tofu test` suite).
 2. Verify the active ACL grants:
    - `group:admin` → `ops` (and `dev`) on `tag:controller` and managed workboxes
      (never `root`).

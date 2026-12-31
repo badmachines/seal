@@ -19,6 +19,9 @@ seal init
 seal init --mode op --op-ref "op://Platform/sops-age-key/private key"
 seal init --mode file --key-file ~/.config/sops/age/keys.txt
 
+# Bootstrap a new repository in 1 command (.sops.yaml, .seal.toml, mise.toml, PR gate)
+seal init --mode repo --envs staging,prod
+
 # Bootstrap a hardened Linux host root broker (/etc/seal/broker.toml + sudoers.d)
 sudo /usr/local/bin/seal init --mode broker --user dev --host-key-file /etc/seal/age.key
 sudo /usr/local/bin/seal broker check --json
@@ -62,6 +65,8 @@ seal rekey secrets/staging.sops.json
 
 # Verify encryption, sops.mac, `.sops.yaml` age recipients, and `.seal.toml` parity (no decryption)
 seal verify
+# Strict mode: also reject stray/unencrypted files, symlinks, unencrypted nested leaves, or missing required recipients
+seal verify --strict --secrets-dir secrets --require-recipient "age1..." --json
 
 # Generate a new age X25519 keypair in zeroized RAM and store it directly in 1Password (prints only public key + op_ref)
 seal keygen --op-vault Platform --op-title sops-age-key
@@ -81,7 +86,7 @@ seal --age-key-op-ref "op://Platform/sops-age-key/private key" run secrets/stagi
 # Check for or install a checksum-verified seal update (mise/Homebrew/Cargo installs print their manager command)
 seal update --check
 seal update
-seal update --version v0.7.0
+seal update --version v0.8.0
 
 # Generate shell completions (bash, zsh, fish, powershell)
 seal completions zsh
@@ -131,19 +136,19 @@ curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | 
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.7.0 SEAL_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.8.0 SEAL_INSTALL_DIR=/usr/local/bin sh
 ```
 
 ### 2. Via `mise` (recommended for pinned team & CI setups)
 
 ```sh
-mise use -g github:badmachines/seal@0.7.0
+mise use -g github:badmachines/seal@0.8.0
 ```
 
 ### 3. Via `cargo`
 
 ```sh
-cargo install --git https://github.com/badmachines/seal.git --tag v0.7.0 --locked
+cargo install --git https://github.com/badmachines/seal.git --tag v0.8.0 --locked
 ```
 
 ### Agent Skill (`SKILL.md`)
@@ -157,11 +162,12 @@ mkdir -p ~/.agents/skills/seal && seal --skill > ~/.agents/skills/seal/SKILL.md
 
 ## Org & Infrastructure Adoption Blueprint
 
-Point any coding agent or platform engineer at [`blueprint/`](https://github.com/badmachines/seal/tree/main/blueprint) to roll out the complete hardened SOPS + `age` + 1Password + `seal` setup for a new repository or organization:
+Point any coding agent or platform engineer at [`blueprint/`](https://github.com/badmachines/seal/tree/main/blueprint) to roll out the complete hardened SOPS + `age` + 1Password + `seal` setup across any number of repositories or organizations with zero copy-paste boilerplate:
 
-- **Track A (Repo):** Drop-in `.sops.yaml`, `.seal.toml`, `mise.toml`, and standalone `verify-sops-recipients.py` validator + unit tests.
-- **Track A + B (Repo + GitHub Actions CI):** Zero-secret PR gate (`sops-verify.yml`) and protected-Environment apply workflow (`infra-apply.yml`) with immutable plan SHA verification.
-- **Track A + B + C (+ Hardened Linux Hosts, `seal broker` & Track C+ `mcp-proxy`):** 1-command `sudo seal init --mode broker --user dev` host bootstrap, `/etc/seal/broker.toml` (`schema_version = 1`), 4-stage zero-lockout `ops` vs `dev` cutover runbook, declarative Tailscale SSH ACL + offline `tofu test` suite, and Track C+ local credential-injecting Streamable HTTP `mcp-proxy` units (Caddy + `mcp-grafana`) launched directly via `seal broker run`.
+1. **Repo bootstrap (Track A):** `seal init --mode repo` generates `.sops.yaml`, `.seal.toml`, `mise.toml`, `.github/workflows/sops-verify.yml`, and `secrets/.gitkeep`, verified by built-in `seal verify --strict`.
+2. **Reusable GitHub Actions CI (Track B):** 6-line PR gate (`uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0`, zero secrets) and protected-Environment OpenTofu plan/apply (`reusable-infra-apply.yml@v0.8.0`, immutable `plan_sha256` + optional AES-256 plan encryption).
+3. **Versioned Tailscale SSH ACL module (Track C):** 10-line OpenTofu caller sourcing `git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0` (supports persistent controllers and CI-only orgs, standalone or composition mode).
+4. **Hardened Linux hosts, `seal broker` & Track C+ `mcp-proxy`:** 1-command `sudo seal init --mode broker --user dev`, `/etc/seal/broker.toml` (`schema_version = 1`), 4-stage zero-lockout `ops` vs `dev` cutover runbook, and local credential-injecting Streamable HTTP `mcp-proxy` units (Caddy + `mcp-grafana`).
 
 ## Development
 

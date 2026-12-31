@@ -6,8 +6,8 @@
 #   age-plugin-se keygen --access-control=any-biometry-or-passcode \
 #     --recipient-type=tag -o ~/.config/sops/age/se-identity.txt
 #
-# Placeholders intentionally fail `seal verify` and `verify-sops-recipients.py`
-# until replaced with valid Bech32 recipients.
+# Placeholders intentionally fail `seal verify --strict` until replaced with
+# valid Bech32 recipients.
 #
 # Recipient format reference:
 #   - Classic X25519 (62 chars):   age1<58-bech32-chars>
