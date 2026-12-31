@@ -1,0 +1,153 @@
+# Generic example of /etc/seal/broker.toml (0644 root:root) managed by
+# `sudo seal init --mode broker --user dev` or rendered by Ansible.
+#
+# Replace <ORG>, <VAULT_OPS>, <OPS_AGE_KEY_ITEM>, and paths before deploying.
+# Validate without decrypting via:
+#   sudo /usr/local/bin/seal broker check --json
+
+schema_version = 1
+
+[runtime]
+target_user = "dev"
+target_home = "/home/dev"
+sops_binary = "/usr/local/bin/sops"
+# Option A — Host-local age private key (0400 root:root), scoped ONLY to this host's profiles:
+host_key_file = "/etc/seal/age.key"
+# Option B — Headless 1Password Service Account (<VAULT_OPS> read-only; zero static age key on disk):
+# op_binary = "/usr/local/bin/op"
+# op_token_file = "/etc/seal/op-sa-token"
+# op_ref = "op://<VAULT_OPS>/<OPS_AGE_KEY_ITEM>/private key"
+no_new_privs = true
+
+[policy]
+max_env_peel_depth = 2
+safe_env_passthrough_exact = ["TF_IN_AUTOMATION", "NO_COLOR", "CI"]
+safe_env_passthrough_prefixes = ["TF_VAR_"]
+forbidden_temp_prefixes = ["/tmp", "/var/tmp", "/dev/shm"]
+extra_denied_basenames = []
+allowed_repo_roots = [
+  "/home/dev/src/github.com/<ORG>",
+  "/home/dev/worktrees/github.com/<ORG>",
+]
+
+# ---------------------------------------------------------------------------
+# Service profiles for Track C+ Local Credential-Injecting MCP Proxy
+# ---------------------------------------------------------------------------
+# Notice:
+#   - `allowed_callers = ["root"]`: `dev` can NEVER invoke these profiles via sudo.
+#   - `target_user = "mcp-proxy"`: `seal broker run` drops privileges to a dedicated
+#     unprivileged service user with PR_SET_DUMPABLE=0 and PR_SET_NO_NEW_PRIVS=1.
+#   - `allowed_keys`: strictly restricts which keys can be injected into RAM.
+
+[profiles.acme-mcp]
+bundle = "/etc/seal/profiles/acme-mcp.sops.json"
+company = "<ORG>"
+target_user = "mcp-proxy"
+allowed_callers = ["root"]
+allowed_keys = ["EXAMPLE_MCP_AUTHORIZATION"]
+allowed_commands = [
+  { kind = "exact_binary", path = "/usr/local/bin/caddy", allowed_args = [
+    "run",
+    "--config",
+    "/etc/mcp-proxy/Caddyfile",
+    "--adapter",
+    "caddyfile",
+  ] },
+]
+
+[profiles.acme-observability]
+bundle = "/etc/seal/profiles/acme-observability.sops.json"
+company = "<ORG>"
+target_user = "mcp-proxy"
+allowed_callers = ["root"]
+allowed_keys = ["GRAFANA_URL", "GRAFANA_SERVICE_ACCOUNT_TOKEN"]
+allowed_commands = [
+  { kind = "exact_binary", path = "/usr/local/bin/mcp-grafana", allowed_args = [
+    "-t",
+    "streamable-http",
+    "-address",
+    "-endpoint-path",
+    "/mcp",
+    "--disable-write",
+    "--usage-stats",
+    "disabled",
+  ], allowed_arg_prefixes = [
+    "127.0.0.1:",
+  ] },
+]
+
+# ---------------------------------------------------------------------------
+# Interactive developer / agent workbox profile (`seal run acme-staging -- ...`)
+# ---------------------------------------------------------------------------
+
+[profiles.acme-staging]
+bundle = "/etc/seal/profiles/acme-staging.sops.json"
+company = "<ORG>"
+allowed_callers = ["dev", "root"]
+allowed_commands = [
+  { kind = "repo_script", allow_direct = true, allowed_script_prefixes = [
+    "scripts/",
+  ], interpreters = [
+    { path = "/usr/bin/python3", allowed_flags = ["-I", "-u"] },
+    { path = "/bin/bash" },
+  ] },
+  { kind = "uv_run", uv_binary = "/usr/local/bin/uv", allowed_python_flags = [
+    "-I",
+    "-u",
+  ] },
+  { kind = "exact_binary", path = "/usr/bin/just", require_cwd_in_roots = [
+    "/home/dev/src/github.com/<ORG>",
+  ], forbidden_flags = [
+    "-f",
+    "--justfile",
+    "-d",
+    "--working-directory",
+    "-g",
+    "--global-justfile",
+    "--evaluate",
+    "--dump",
+    "--shell",
+    "--shell-arg",
+    "--shell-command",
+    "--command",
+    "--chooser",
+    "--dotenv-command",
+    "-E",
+    "--dotenv-path",
+    "-F",
+    "--dotenv-filename",
+  ] },
+]
+
+# ---------------------------------------------------------------------------
+# Repository bundle execution & optional controller-host write delegation
+# ---------------------------------------------------------------------------
+# Fail-closed by default on workboxes (`enabled = false`, `allow_write = false`).
+#
+# On a dedicated controller host, set `enabled = true` and `allow_write = true`
+# so unprivileged `dev` can seamlessly run `seal set`, `seal unset`, and
+# `seal deliver` (delegated via `sudo -n /usr/local/bin/seal broker ...`)
+# without holding any age key or 1Password token.
+#
+# IMPORTANT: Keep Tier-0 bundles encrypted to a separate age key that is NOT
+# configured here; `denied_path_patterns` is defense-in-depth only.
+
+[bundles]
+enabled = false
+allow_write = false
+allowed_roots = []
+denied_path_patterns = ["^.*/secrets/tier0/.*$"]
+allowed_commands = []
+
+# Controller-host example (replace the [bundles] block above on controllers):
+# [bundles]
+# enabled = true
+# allow_write = true
+# allowed_roots = ["/home/dev/src/github.com/<ORG>/<PROJECT>/secrets"]
+# denied_path_patterns = ["^.*/secrets/tier0/.*$"]
+# allowed_callers = ["dev", "root"]
+# op_ref = "op://<VAULT_OPS>/<OPS_AGE_KEY_ITEM>/private key"
+# allowed_commands = [
+#   { kind = "exact_binary", path = "/usr/local/bin/tofu", forbidden_flags = ["-chdir"] },
+#   { kind = "exact_binary", path = "/usr/bin/ansible-playbook" },
+# ]

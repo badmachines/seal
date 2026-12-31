@@ -13,7 +13,7 @@ tracks you need:
 |---|---|---|
 | **Track A** | Repository secrets (`SOPS` + `age` + `seal` + `.sops.yaml` + `.seal.toml` + `mise.toml` + recipient/encryption validator) | No |
 | **Track A + B** | Repo + GitHub Actions CI (`sops-verify.yml` PR gate + `infra-apply.yml` protected-Environment apply with immutable plan SHA) | No |
-| **Track A + B + C** | Repo + CI + Hardened Linux hosts / agent workboxes + Tailscale SSH (`ops` vs `dev` cutover, Tailscale ACLs + `tofu test`, command-allowlisted root secret broker) | Yes |
+| **Track A + B + C** | Repo + CI + Hardened Linux hosts / agent workboxes + Tailscale SSH (`ops` vs `dev` cutover, Tailscale ACLs + `tofu test`, built-in `seal broker`, and Track C+ local credential-injecting `mcp-proxy`) | Yes |
 
 Read [architecture.md](architecture.md) for the full threat model, key
 hierarchy rationale, Secure Enclave (`age1tag1...`) details, and broker design.
@@ -31,7 +31,7 @@ out-of-band:
 | **Encrypted secrets** | `secrets/**/*.sops.{json,yaml,yml}` (AES-256-GCM encrypted values + MAC) | — |
 | **Encryption policy** | `.sops.yaml` (public `age` recipients & path rules), `.seal.toml` (non-secret `op://` refs & parity pairs), `mise.toml` (pinned tools) | — |
 | **CI & verification** | `.github/workflows/sops-verify.yml`, `.github/workflows/infra-apply.yml`, `scripts/verify-sops-recipients.py` | — |
-| **Host & network policy** *(Track C)* | `tofu-tailscale/ops-ssh-acl.tf`, `ops-ssh-acl.tftest.hcl`, Ansible roles & `/etc/sops-access/policy.json` schema | — |
+| **Host & network policy** *(Track C)* | `tofu-tailscale/ops-ssh-acl.tf`, `ops-ssh-acl.tftest.hcl`, Ansible roles, `/etc/seal/broker.toml` schema & Track C+ `mcp-proxy` units | — |
 | **1. 1Password vaults** | Only non-secret `op://<VAULT>/<ITEM>/private key` references | **`<VAULT_TIER0>`** (human-only, Touch ID / interactive; holds `&recovery` and optional `&tier0`) and **`<VAULT_OPS>`** (holds `&ops` / `&ci_staging` / `&ci_prod`) |
 | **2. Optional headless SA token** | — | Scoped read-only 1Password Service Account token (`OP_SERVICE_ACCOUNT_TOKEN`) granted read-only access to **`<VAULT_OPS>` ONLY** — stored in protected GitHub Environments (Track B) and/or `0400 root:root` on a controller host (Track C). **Never** granted access to `<VAULT_TIER0>`. |
 | **3. Optional MacBook Secure Enclave key** | Only its public `age1tag1...` recipient in `.sops.yaml` | Non-exportable hardware private key inside macOS Secure Enclave (`age-plugin-se --recipient-type=tag`), **always paired** with the 1Password `&recovery` key for instant laptop replacement. |
@@ -124,7 +124,7 @@ private keys or service account tokens into chat, issues, or Git):
   Always pair `age1tag1...` with `&recovery` in `.sops.yaml` — never make it the sole recipient.
 - [ ] **(Track B / Track C) Create a read-only 1Password Service Account** scoped strictly to `<VAULT_OPS>` (read-only; zero access to `<VAULT_TIER0>`):
   - For **Track B**: store `OP_SERVICE_ACCOUNT_TOKEN` in protected GitHub Environments (e.g., `<PROJECT>-staging`, `<PROJECT>-prod` with Required Reviewers + `main`-only deployment branch policy). Never store it as a repository-wide secret accessible to PRs.
-  - For **Track C** (optional controller host): place the token out-of-band at `/etc/sops/controller/op-service-account.token` (`0400 root:root`).
+  - For **Track C** (optional controller host): place the token out-of-band at `/etc/seal/op-sa-token` (`0400 root:root`).
 - [ ] **Provide only the public keys (`age1...`, `age1tag1...`) and non-secret `op://` references** back to the agent.
 
 ### Step 2 — Apply Track A (Repository Templates)
@@ -164,14 +164,31 @@ Copy the workflows from [`blueprint/github-actions/`](github-actions/) into `.gi
   - Verify immutable plan SHA-256 parity between `plan` and `apply`.
   - Confirm `seal run <bundle> -- <tofu|ansible>` strips `OP_*`/`SOPS_*`/`AGE_*`/`SEAL_*` before executing the child process.
 
-### Step 4 — Apply Track C (Hardened Linux Hosts, Tailscale SSH & Root Broker)
+### Step 4 — Apply Track C (Hardened Linux Hosts, `seal broker` & Track C+ `mcp-proxy`)
 
 Only when managing self-hosted Linux servers, controllers, or AI agent workboxes:
 
 - [ ] **Tailscale SSH ACLs:** Adapt [`tofu-tailscale/ops-ssh-acl.tf`](tofu-tailscale/ops-ssh-acl.tf) and [`tofu-tailscale/ops-ssh-acl.tftest.hcl`](tofu-tailscale/ops-ssh-acl.tftest.hcl).
   - Run `tofu test` to assert `group:admin -> ops`, `tag:controller -> ops@workbox`, zero `root` SSH anywhere, and zero `tag:controller -> ops@controller` or `workbox -> controller` paths.
+- [ ] **1-Command Linux Host Broker Bootstrap (zero custom Ruby/shell scripts):**
+  Install the static `seal` binary at `/usr/local/bin/seal` (`0755 root:root`), then bootstrap `/etc/seal/broker.toml`, `/etc/seal/profiles`, and a `visudo -cf`-validated `/etc/sudoers.d/90-seal-broker` in one command:
+  ```sh
+  sudo /usr/local/bin/seal init --mode broker --user dev --host-key-file /etc/seal/age.key
+  ```
+  *(Use `--dry-run` first to preview the exact TOML and sudoers rule, or pass `--op-bin /usr/local/bin/op --op-token-file /etc/seal/op-sa-token --op-ref "op://<VAULT_OPS>/<OPS_AGE_KEY_ITEM>/private key"` on a controller host.)*
+- [ ] **Configure `/etc/seal/broker.toml`:** Adapt [`ansible/broker.toml.example`](ansible/broker.toml.example) (`schema_version = 1`), ensuring every profile declares a non-empty `allowed_commands` list, then validate without decrypting:
+  ```sh
+  sudo /usr/local/bin/seal broker check --json
+  ```
+- [ ] **Controller-host write delegation (optional):** On dedicated controller hosts where unprivileged `dev` rotates or delivers encrypted repository bundles without holding an `age` key or 1Password token, set `[bundles] enabled = true` and `allow_write = true` with narrow `allowed_roots` (and keep Tier-0 bundles encrypted to a separate key not configured in `broker.toml`). Unprivileged `seal set`, `seal unset`, and `seal deliver` then delegate seamlessly to `sudo -n /usr/local/bin/seal broker set|unset|deliver` over stdin (zero secrets in argv).
+- [ ] **Track C+ Local Credential-Injecting MCP Proxy ("Bifrost for MCPs"):**
+  Eliminate `mcp-remote` and keep upstream MCP tokens completely out of `dev`'s env, argv, disk, and RAM by running local loopback Streamable HTTP endpoints (`http://127.0.0.1:<port>/mcp`) launched directly by systemd via `seal broker run --only ...` (zero custom launcher scripts):
+  - Create a dedicated unprivileged service user `mcp-proxy` (`useradd --system --no-create-home --shell /usr/sbin/nologin mcp-proxy`).
+  - Declare root-only service profiles in `/etc/seal/broker.toml` with `allowed_callers = ["root"]`, `target_user = "mcp-proxy"`, and strict `allowed_keys` (see `acme-mcp` and `acme-observability` in [`ansible/broker.toml.example`](ansible/broker.toml.example)).
+  - Deploy [`ansible/mcp-proxy/Caddyfile.example`](ansible/mcp-proxy/Caddyfile.example) → `/etc/mcp-proxy/Caddyfile` (`admin off`, `auto_https off`, `persist_config off`, `Host`/`Origin` 403 guards, `/healthz`, exact-path `handle /mcp` with `flush_interval -1` and `header_up Authorization {$EXAMPLE_MCP_AUTHORIZATION}`).
+  - Deploy [`ansible/mcp-proxy/mcp-proxy-caddy.service.example`](ansible/mcp-proxy/mcp-proxy-caddy.service.example) and [`ansible/mcp-proxy/mcp-grafana@.service.example`](ansible/mcp-proxy/mcp-grafana@.service.example) to `/etc/systemd/system/` (hardened with `CapabilityBoundingSet=CAP_SETUID CAP_SETGID`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, `LimitCORE=0`).
+  - Point Claude Code, Codex, and Antigravity directly at `http://127.0.0.1:18081/mcp` / `http://127.0.0.1:18082/mcp` — native Streamable HTTP with zero secrets held by `dev` or agents.
 - [ ] **4-stage zero-lockout `ops` admin cutover:** Follow [`ansible/ops-admin-cutover.md`](ansible/ops-admin-cutover.md) strictly in order. Do **not** drop `dev`'s `NOPASSWD:ALL` until both Tailscale SSH and break-glass port `2222` `ops` paths pass Stage 3 verification.
-- [ ] **Command-allowlisted root secret broker:** Adapt [`ansible/sops-broker-policy.example.json`](ansible/sops-broker-policy.example.json) to render `/etc/sops-access/policy.json` (`0644 root:root` or `0640 root:<group>`), ensuring every profile has a non-empty `allowed_commands` list and hard denylist enforcement runs before any decryption.
 
 ---
 
@@ -256,12 +273,13 @@ Run every gate below before opening a PR or declaring adoption complete:
   ```sh
   tofu -chdir=tofu/tailscale test
   ```
-- [ ] *(Track C only)* **Host broker negative test (must deny secret dumping):**
+- [ ] *(Track C only)* **Host broker negative test (must deny secret dumping and `dev` access to root-only MCP profiles):**
   ```sh
   # Must fail closed with non-zero exit before decrypting:
-  ! seal run <profile> -- env
-  ! seal run <profile> -- printenv
-  ! seal run <profile> -- sh -c 'env'
+  ! seal run acme-staging -- env
+  ! seal run acme-staging -- printenv
+  ! seal run acme-staging -- sh -c 'env'
+  ! seal run acme-mcp -- /usr/local/bin/caddy run --config /etc/mcp-proxy/Caddyfile --adapter caddyfile
   ```
 
 ---
@@ -287,5 +305,9 @@ blueprint/
 │   └── ops-ssh-acl.tftest.hcl                     # Offline mock_provider tofu test assertions
 └── ansible/
     ├── ops-admin-cutover.md                       # 4-stage zero-lockout dev -> ops admin separation runbook
-    └── sops-broker-policy.example.json            # Per-profile command-allowlisted root broker policy schema
+    ├── broker.toml.example                        # schema_version = 1 /etc/seal/broker.toml (mcp-proxy, dev & controller)
+    └── mcp-proxy/
+        ├── Caddyfile.example                      # Track C+ loopback Streamable HTTP reverse proxy with Host/Origin guards
+        ├── mcp-proxy-caddy.service.example        # Hardened systemd unit launching Caddy directly via `seal broker run`
+        └── mcp-grafana@.service.example           # Hardened systemd template unit launching mcp-grafana via `seal broker run`
 ```

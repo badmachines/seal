@@ -108,10 +108,17 @@ This stage is strictly additive; `dev` retains its existing access throughout.
       ```sh
       ansible-playbook -i inventory/hosts.yml --limit <host> -e ansible_user=ops --check --diff playbooks/site.yml
       ```
-- [ ] **Root secret broker smoke check as `dev`:**
-      Verify `/usr/local/sbin/sops-workspace-run` (and `/etc/sops-access/policy.json`)
-      is installed, root-owned (`0755`/`0644`), and ready before removing `dev`'s
-      broad sudo rule.
+- [ ] **Root secret broker bootstrap & smoke check:**
+      Bootstrap `/etc/seal/broker.toml` and `/etc/sudoers.d/90-seal-broker`
+      with a single command (validates `/usr/local/bin/seal` ownership and runs
+      `visudo -cf` before committing):
+      ```sh
+      sudo /usr/local/bin/seal init --mode broker --user dev --host-key-file /etc/seal/age.key
+      sudo /usr/local/bin/seal broker check --json
+      ```
+      Verify `/usr/local/bin/seal` (`0755 root:root`), `/etc/seal/broker.toml`
+      (`0644 root:root`), and `/etc/sudoers.d/90-seal-broker` (`0440 root:root`)
+      are ready before removing `dev`'s broad sudo rule.
 
 If **any** Stage 3 check fails, fix it while `dev` still has access. Do NOT
 proceed to Stage 4 until all five checks are green.
@@ -122,14 +129,16 @@ proceed to Stage 4 until all five checks are green.
 
 Execute Stage 4 **connected as `ops`**:
 
-1. Install the exact, wildcard-free sudoers rule for the root secret broker at
-   `/etc/sudoers.d/20-dev-sops-broker` (`0440 root:root`, validate with
-   `visudo -cf`):
+1. Confirm the managed sudoers drop-in created by `sudo seal init --mode broker --user dev`
+   is in place at `/etc/sudoers.d/90-seal-broker` (`0440 root:root`, validated
+   with `visudo -cf`):
    ```text
-   Defaults! /usr/local/sbin/sops-workspace-run env_reset
-   dev ALL=(root) NOPASSWD: /usr/local/sbin/sops-workspace-run
+   Defaults!/usr/local/bin/seal env_reset, secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+   dev ALL=(root) NOPASSWD: /usr/local/bin/seal broker list, /usr/local/bin/seal broker list --json, /usr/local/bin/seal broker check, /usr/local/bin/seal broker check --json, /usr/local/bin/seal broker run *, /usr/local/bin/seal broker exec *, /usr/local/bin/seal broker set *, /usr/local/bin/seal broker unset *, /usr/local/bin/seal broker deliver, /usr/local/bin/seal broker deliver --json
    ```
-   *(Never use `*` wildcards or shell wrappers in `sudoers.d`.)*
+   *(`seal broker` hard-locks `--config` to `/etc/seal/broker.toml` whenever
+   invoked under `sudo`, and enforces per-profile `allowed_commands` + hard
+   denylists strictly before any decryption.)*
 2. Remove `dev`'s `NOPASSWD:ALL` sudoers file(s) (e.g., `/etc/sudoers.d/90-dev`
    or cloud-init sudoers entries) and validate `sudo visudo -c`.
 3. Remove `dev` from all root-equivalent and privileged groups:
@@ -153,11 +162,11 @@ Execute Stage 4 **connected as `ops`**:
          ```
    - [ ] `dev` cannot read host SOPS keys or break-glass `ops` keys:
          ```sh
-         ssh dev@<host> 'test ! -r /etc/sops/host/age.key && test ! -w /etc/ssh/authorized_keys/ops'
+         ssh dev@<host> 'test ! -r /etc/seal/age.key && test ! -w /etc/ssh/authorized_keys/ops'
          ```
-   - [ ] `dev` CAN run allowlisted commands via `seal run <profile> -- <allowed-cmd>`:
+   - [ ] `dev` CAN inspect broker profiles and run allowlisted commands via `seal run <profile> -- <allowed-cmd>`:
          ```sh
-         ssh dev@<host> 'seal check --json && seal list --json'
+         ssh dev@<host> 'seal check --json && sudo -n /usr/local/bin/seal broker list --json'
          ```
    - [ ] `dev` CANNOT dump secrets through the broker:
          ```sh
@@ -176,7 +185,8 @@ If a legitimate automation workflow breaks immediately after Stage 4:
 1. Connect via **either** verified `ops` path (Tailscale SSH or port `2222`).
 2. Inspect the broker denial reason in `stderr` or syslog/journald — in almost
    all cases the right fix is adding a narrow `allowed_commands` entry in
-   `/etc/sops-access/policy.json` (committed via Git + Ansible), NOT restoring
+   `/etc/seal/broker.toml` (committed via Git + Ansible and verified with
+   `sudo /usr/local/bin/seal broker check --json`), NOT restoring
    `NOPASSWD:ALL`.
 3. Only for true emergency host recovery, temporarily restore a time-boxed
    `sudoers.d` rule via `ops`, capture the root cause, and re-run Stage 4.

@@ -1,0 +1,40 @@
+# Hardened systemd unit for Track C+ Local Credential-Injecting MCP Proxy (Caddy).
+# Install to /etc/systemd/system/mcp-proxy-caddy.service (0644 root:root).
+#
+# Zero custom launcher scripts: systemd invokes `seal broker run` directly as root
+# with only CAP_SETUID + CAP_SETGID. `seal broker run` validates the command rule,
+# decrypts ONLY `EXAMPLE_MCP_AUTHORIZATION` from the `acme-mcp` profile in zeroized
+# RAM, drops privileges to `mcp-proxy` (initgroups/setgid/setuid + PR_SET_DUMPABLE=0
+# + PR_SET_NO_NEW_PRIVS=1), and execve's Caddy.
+
+[Unit]
+Description=Local Credential-Injecting MCP Reverse Proxy (Caddy via seal broker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/seal broker run --only EXAMPLE_MCP_AUTHORIZATION acme-mcp -- /usr/local/bin/caddy run --config /etc/mcp-proxy/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=2s
+
+# Strict capability and filesystem confinement.
+# CAP_SETUID + CAP_SETGID are required solely for `seal broker run` to drop from
+# root to `target_user = "mcp-proxy"` before exec'ing Caddy.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

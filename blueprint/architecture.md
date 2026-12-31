@@ -31,7 +31,8 @@ flowchart TB
     subgraph HOST["Track C: Hardened Linux Host / Agent Workbox"]
         OPS_U["ops user (admin)\nTailscale SSH + port 2222\n/etc/ssh/authorized_keys/ops"]
         DEV_U["dev user (unprivileged)\nZero NOPASSWD:ALL\nZero docker/wheel group"]
-        BROKER["Root Secret Broker\n/usr/local/sbin/sops-*-run\npolicy.json allowlist + denylist\nsetpriv drop -> child"]
+        BROKER["Built-in Root Secret Broker\n/usr/local/bin/seal broker\n/etc/seal/broker.toml (schema v1)\ninitgroups/setgid/setuid + no_new_privs"]
+        MCP["Track C+ mcp-proxy (uid: mcp-proxy)\n127.0.0.1:<port>/mcp (Streamable HTTP)\nCaddy + mcp-grafana via seal broker run"]
     end
 
     V0 -. "Human decrypt\n(Tier-0 + Recovery)" .-> T0_B
@@ -41,7 +42,9 @@ flowchart TB
     SOPS_CFG --> PR
     ENV_B --> APPLY
     OPS_B --> BROKER
-    DEV_U -->|"Exact sudo -n broker only\n(or AF_UNIX SO_PEERCRED)"| BROKER
+    DEV_U -->|"sudo -n seal broker\n(90-seal-broker)"| BROKER
+    BROKER -->|"allowed_callers=root\ntarget_user=mcp-proxy"| MCP
+    DEV_U -->|"Native Streamable HTTP\n(zero tokens in dev RAM)"| MCP
 ```
 
 ---
@@ -239,52 +242,126 @@ Never drop `dev`'s administrative privileges in the same step that introduces
 
 ---
 
-## 5. Command-Allowlisted Root Secret Broker & `SO_PEERCRED` Delivery
+## 5. Built-In `seal broker`, Write Delegation & Track C+ `mcp-proxy`
 
-When an unprivileged `dev` user (or AI agent) needs to run an approved tool
-with decrypted secrets on a Linux host without ever receiving the `age` key or
-reading raw secret values:
+Instead of maintaining bespoke Ruby or shell broker scripts on every Linux
+host, `seal` ships a portable, static Rust root broker (`seal broker`) and a
+single-command host bootstrap (`sudo seal init --mode broker --user dev`).
 
-### Fail-Closed Root Broker Execution Flow
+### One-Command Host Bootstrap (`sudo seal init --mode broker`)
 
-1. **Validate caller & tenant:** Resolve `SUDO_UID`, verify caller is
-   authorized for the requested profile(s), and reject cross-tenant profile
-   mixing or duplicate profile names.
+Running `sudo /usr/local/bin/seal init --mode broker --user dev`:
+
+1. Verifies `/usr/local/bin/seal` is a regular, non-symlink, root-owned,
+   non-group/world-writable executable with safe root-owned ancestor
+   directories.
+2. Creates `/etc/seal` (`0755 root:root`), `/etc/seal/profiles`
+   (`0750 root:root`), and `/etc/seal/broker.toml` (`0644 root:root`,
+   `schema_version = 1`, fail-closed by default).
+3. Stages `/etc/sudoers.d/90-seal-broker` (`0440 root:root`), validates it with
+   `visudo -cf` **before** modifying `/etc/seal/broker.toml` or
+   `/etc/sudoers.d/`, and commits both atomically.
+
+When `/etc/seal/broker.toml` is present on a host, unprivileged
+`seal run <profile> [--only K1,K2] -- <cmd...>` automatically delegates to
+`sudo -n /usr/local/bin/seal broker run ...`, and `seal broker` hard-locks
+`--config` to `/etc/seal/broker.toml` whenever `SUDO_USER`/`SUDO_UID` is set
+(refusing setuid execution altogether).
+
+### Fail-Closed `seal broker` Execution Flow
+
+1. **Validate caller, tenant & target user:** Resolve `SUDO_UID` / `SUDO_USER`
+   (refusing mismatches), verify caller is in `allowed_callers`, reject
+   cross-company profile mixing, verify multi-profile invocations agree on
+   `target_user` (never `root`), and enforce `PR_SET_DUMPABLE=0`.
 2. **Validate command BEFORE any key fetch or decryption:**
    - Resolve executable path via a trusted `PATH` (never caller-controlled
      `PATH` or relative `./` outside approved repo roots).
    - Verify `realpath` containment, regular non-symlink file, safe ownership
-     (`root` or runtime user), non-group/world-writable mode, and **hard
+     (`root` or target user), non-group/world-writable mode, and **hard
      refusal** of temporary directories (`/tmp`, `/var/tmp`, `/dev/shm`).
-   - **Bounded wrapper peeling:** Peel at most `MAX_ENV_PEEL_DEPTH` (default
-     `2`) leading `env VAR=val` wrappers, permitting only an explicit allowlist
-     of non-secret coordination variables (e.g., `TF_IN_AUTOMATION`,
-     `ANSIBLE_VERBOSITY`, `TERM`, `NO_COLOR`) and rejecting any forbidden
-     loader/secret variables.
-   - **Per-profile allowlist (`policy.json`):** Every declared profile MUST
-     define a non-empty `allowed_commands` list (exact pinned binaries,
-     approved `mise` MCP/wrangler tools with URL allowlists, committed repo
-     scripts under approved roots, or root-owned deploy executors).
+   - **Bounded wrapper peeling:** Peel at most `max_env_peel_depth` (default
+     `2`, max `8`) leading `/usr/bin/env VAR=val` wrappers, permitting only
+     explicitly allowlisted non-secret variables (`TF_IN_AUTOMATION`,
+     `NO_COLOR`, `CI`, `TF_VAR_*`).
+   - **Strongly-typed per-profile allowlist (`/etc/seal/broker.toml`):** Every
+     profile declares a non-empty `allowed_commands` list (`exact_binary`,
+     `repo_script`, `mise_exec`, or `uv_run`). Multi-profile calls require the
+     **strict intersection** of all requested profiles' command policies.
    - **Defense-in-depth hard denylist:** Reject secret-dumping and arbitrary
-     evaluation primitives against both invoked and resolved basenames:
-     `env` (bare), `printenv`, `cat`, `jq`, `awk`, `sed`, `grep`, `base64`,
-     `xxd`, `curl`, `wget`, `nc`, `ssh`, `perl`, `php`, `lua`, `node`, `deno`,
-     `xargs`, `find`, and interactive/eval flags (`-c`, `-e`, `--eval`, `-m`,
-     `-p`, `-i`, `-`) on shells and interpreters (`sh -c`, `bash -c`,
-     `python3 -c`, `ruby -e`).
-   - **Zero inline-eval callers:** Every caller invokes a committed, audited
-     script or exact binary — never `sh -c '...'` or `python3 -c '...'`.
-3. **Decrypt in root RAM, drop privileges, exec:**
-   - Decrypt bundles in root memory with `umask 077`, never touching disk or
-     `argv`.
-   - Pass decrypted JSON over an inherited file descriptor (e.g., fd `3`,
-     preserving caller `stdin` on fd `0`) into a minimal merge helper after
-     dropping privileges permanently via `setpriv --reuid=... --regid=...
-     --init-groups --no-new-privs`.
-   - Scrub all `SOPS_*`/`AGE_*`/`OP_*`/`SEAL_*` variables and `exec` the
-     validated target command.
+     evaluation primitives (`printenv`, shells, `cat`, `jq`, `awk`, `sed`,
+     `grep`, `rg`, `base64`, `xxd`, `curl`, `wget`, `nc`, `ssh`, `perl`, `php`,
+     `lua`, bare `node`, and eval flags `-c`, `-e`, `-E`, `-r`, `-m`, `-i`,
+     `-s`, `-p`, `--eval`, `--print`, `--command`, `--interactive`, `-`).
+   - **Pre-decryption `--only` / `allowed_keys` check:** Fail closed before
+     calling `sops` or `op` if requested keys are dangerous or excluded by
+     `allowed_keys`.
+3. **Decrypt in root RAM, drop privileges, `execve`:**
+   - Decrypt bundles in zeroized root memory with `umask 077`, never touching
+     disk or `argv`.
+   - Drop privileges permanently via `initgroups` → `setgid` → `setuid`,
+     enforce Linux `PR_SET_DUMPABLE=0` and `PR_SET_NO_NEW_PRIVS=1`
+     (`no_new_privs = true`), scrub all `SOPS_*`/`AGE_*`/`OP_*`/`SEAL_*`/
+     loader/interpreter env vars, and `execve` the canonicalized binary.
 
-### `SO_PEERCRED` Unix-Socket Delivery Pattern (Multi-Bundle OpenTofu & Daemons)
+### Seamless Controller Write Delegation (`[bundles] allow_write = true`)
+
+On dedicated controller hosts (never workboxes), opting in to
+`[bundles] enabled = true` and `allow_write = true` with narrow `allowed_roots`
+allows unprivileged `dev` to run normal `seal set`, `seal unset`, and
+`seal deliver` commands without holding any `age` key or 1Password token:
+
+- When unprivileged `seal` detects `allow_write = true` in
+  `/etc/seal/broker.toml` (and no explicit `--age-key-*` or ambient
+  `SOPS_AGE_KEY*` override is active), it transparently delegates to
+  `sudo -n /usr/local/bin/seal broker set|unset|deliver`, streaming secret
+  values exclusively over `stdin` into zeroized RAM.
+- The broker verifies path containment under `allowed_roots` (rejecting
+  symlinks, temp paths, and `denied_path_patterns`), encrypts in root memory,
+  and commits via component-wise `openat(..., O_NOFOLLOW)`, CSPRNG temp files,
+  `fchown`/`fchmod`, and `renameat`.
+- **Cryptographic Tier-0 boundary:** Because SOPS MAC does not bind file paths,
+  always encrypt Tier-0 bundles to a separate `age` key not configured under
+  `[bundles]`; `denied_path_patterns` is defense-in-depth only.
+
+### Track C+ Local Credential-Injecting MCP Proxy ("Bifrost for MCPs")
+
+Traditional remote MCP setups (`mcp-remote` or static bearer tokens in
+`~/.claude.json` / `~/.codex/config.toml`) expose long-lived SaaS tokens in
+`dev`-readable config files, process `argv`, or agent-accessible RAM.
+
+Track C+ eliminates `mcp-remote` and isolates MCP credentials behind a local
+loopback Streamable HTTP proxy (`http://127.0.0.1:<port>/mcp`) launched
+directly by systemd via `seal broker run` — with **zero custom launcher
+scripts**:
+
+1. **Dedicated unprivileged service user (`mcp-proxy`):** Separate UID/GID from
+   `dev`, so `dev` cannot `ptrace`, read `/proc/<pid>/environ`, or access
+   service state.
+2. **Root-only broker profiles:** Service profiles in `/etc/seal/broker.toml`
+   set `allowed_callers = ["root"]`, `target_user = "mcp-proxy"`, strict
+   `allowed_keys`, and exact binary/argument rules (`caddy` or `mcp-grafana`).
+   Unprivileged `dev` can never invoke these profiles through `sudo`.
+3. **Hardened systemd units (`mcp-proxy-caddy.service`, `mcp-grafana@.service`):**
+   - Run `ExecStart=/usr/local/bin/seal broker run --only <KEYS> <PROFILE> -- <BIN ...>`
+     under `CapabilityBoundingSet=CAP_SETUID CAP_SETGID`, `NoNewPrivileges=yes`,
+     `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, and `LimitCORE=0`.
+   - `seal broker run` decrypts only the allowlisted key(s) in zeroized root
+     RAM, drops to `mcp-proxy`, and `execve`s the server directly.
+4. **Loopback reverse-proxy guards (`Caddyfile.example`):**
+   - Disables Caddy admin API (`admin off`), `auto_https off`, and
+     `persist_config off`.
+   - Rejects unexpected `Host` headers and any browser `Origin` header with
+     HTTP `403` (preventing DNS-rebinding and cross-origin exfiltration).
+   - Forwards only exact `handle /mcp` with `flush_interval -1` (SSE /
+     Streamable HTTP), `header_up Host {upstream_hostport}`, and
+     `header_up Authorization {$EXAMPLE_MCP_AUTHORIZATION}` (404 on all other
+     paths, plus unauthenticated `/healthz`).
+5. **Native client configuration:** Claude Code, Codex, and Antigravity connect
+   to native Streamable HTTP `http://127.0.0.1:<port>/mcp` with zero secrets in
+   client configs, env, argv, or agent context.
+
+### `SO_PEERCRED` Unix-Socket Delivery Pattern (Multi-Bundle Daemons)
 
 For multi-bundle OpenTofu wrappers, remote build dispatchers, or host services
 where `sudo` rules become awkward or multi-tenant isolation is needed without

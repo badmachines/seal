@@ -1,0 +1,78 @@
+# Generic Caddyfile for Track C+ Local Credential-Injecting MCP Proxy.
+# Installed at /etc/mcp-proxy/Caddyfile (0644 root:root) and launched directly via:
+#   /usr/local/bin/seal broker run --only EXAMPLE_MCP_AUTHORIZATION acme-mcp -- \
+#     /usr/local/bin/caddy run --config /etc/mcp-proxy/Caddyfile --adapter caddyfile
+#
+# Security guarantees:
+#   - Binds strictly to 127.0.0.1 (never LAN/Tailscale/public interfaces).
+#   - Disables Caddy admin API, automatic HTTPS, and on-disk config persistence.
+#   - Enforces Host allowlist and rejects browser Origin headers (DNS-rebinding / CSRF).
+#   - Injects Authorization from zeroized RAM env ({$EXAMPLE_MCP_AUTHORIZATION}) ONLY
+#     for the exact `/mcp` path with streaming SSE/Streamable HTTP flush (`flush_interval -1`).
+#   - Unprivileged `dev` coding agents connect to `http://127.0.0.1:18081/mcp` and
+#     never see the upstream credential in env, argv, files, or LLM transcripts.
+
+{
+	admin off
+	auto_https off
+	persist_config off
+}
+
+http://127.0.0.1:18081 {
+	# Guard 1: Reject unexpected Host headers (DNS-rebinding defense).
+	@bad_host not host 127.0.0.1 localhost
+	handle @bad_host {
+		respond "forbidden host\n" 403
+	}
+
+	# Guard 2: Reject browser-initiated cross-origin requests.
+	@has_origin header Origin *
+	handle @has_origin {
+		respond "forbidden origin\n" 403
+	}
+
+	# Health check endpoint (never forwards credentials).
+	handle /healthz {
+		respond "ok\n" 200
+	}
+
+	# Exact-path Streamable HTTP MCP reverse proxy with credential injection.
+	handle /mcp {
+		reverse_proxy https://mcp.example.com {
+			flush_interval -1
+			header_up Host {upstream_hostport}
+			header_up Authorization {$EXAMPLE_MCP_AUTHORIZATION}
+		}
+	}
+
+	# Fail closed on all other paths so credentials are never sent elsewhere.
+	handle {
+		respond "not found\n" 404
+	}
+}
+
+# Example second upstream (bind on a dedicated loopback port per MCP service):
+#
+# http://127.0.0.1:18083 {
+# 	@bad_host not host 127.0.0.1 localhost
+# 	handle @bad_host {
+# 		respond "forbidden host\n" 403
+# 	}
+# 	@has_origin header Origin *
+# 	handle @has_origin {
+# 		respond "forbidden origin\n" 403
+# 	}
+# 	handle /healthz {
+# 		respond "ok\n" 200
+# 	}
+# 	handle /mcp {
+# 		reverse_proxy https://metrics.example.com {
+# 			flush_interval -1
+# 			header_up Host {upstream_hostport}
+# 			header_up Authorization {$METRICS_MCP_AUTHORIZATION}
+# 		}
+# 	}
+# 	handle {
+# 		respond "not found\n" 404
+# 	}
+# }

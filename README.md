@@ -8,7 +8,8 @@ Agent-safe CLI for **SOPS + `age`** secrets, **1Password (`op`)** sealing, and s
 - **Zero-decryption metadata for agents:** `seal keys`, `seal diff`, and `seal verify` inspect encrypted SOPS JSON/YAML bundles without requiring an `age` private key.
 - **Native 1Password `age` key loading:** Load decryption keys on the fly via `--age-key-op-ref` or per-path `.seal.toml` rules with a per-invocation zeroized in-memory cache (one `op read` per key ref across multi-bundle commands).
 - **Idempotent Git diffs:** `seal set`, `seal deliver`, and `seal rekey` skip unchanged values and up-to-date bundles so files stay byte-identical when nothing changed.
-- **Strict environment guardrails:** `seal run` strips `SOPS_*`, `AGE_*`, `INFISICAL_*`, `SEAL_*`, and `OP_*` (`OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_SESSION_*`) from inherited environments on both broker and local paths, rejects reserved or session/loader/interpreter variable names (`PATH`, `HOME`, `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `XDG_*`, etc.), refuses cross-profile key collisions, supports least-privilege `--only KEY1,KEY2` filtering, and delegates to the host root broker (`/usr/local/sbin/sops-workspace-run`) when running against host broker profiles.
+- **Built-in root secret broker (`seal broker`) & 1-command host bootstrap:** Bootstrap hardened Linux hosts with `sudo seal init --mode broker --user dev` (writes `/etc/seal/broker.toml` + `visudo -cf`-validated `/etc/sudoers.d/90-seal-broker`, zero custom Ruby/shell scripts). Enforces strongly-typed pre-decryption command allowlists, hard denylists, `initgroups`/`setgid`/`setuid` privilege drop, `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, and opt-in controller write delegation (`[bundles] allow_write = true`).
+- **Strict environment guardrails:** `seal run` strips `SOPS_*`, `AGE_*`, `INFISICAL_*`, `SEAL_*`, and `OP_*` (`OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_SESSION_*`) from inherited environments on both broker and local paths, rejects reserved or session/loader/interpreter variable names (`PATH`, `HOME`, `LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`, `PYTHONPATH`, `XDG_*`, etc.), refuses cross-profile key collisions, supports least-privilege `--only KEY1,KEY2` filtering, and automatically delegates to `seal broker` when `/etc/seal/broker.toml` is present.
 
 ## Commands
 
@@ -18,12 +19,24 @@ seal init
 seal init --mode op --op-ref "op://Platform/sops-age-key/private key"
 seal init --mode file --key-file ~/.config/sops/age/keys.txt
 
-# List host broker profiles (/etc/sops-access/policy.json) or repo bundles
+# Bootstrap a hardened Linux host root broker (/etc/seal/broker.toml + sudoers.d)
+sudo /usr/local/bin/seal init --mode broker --user dev --host-key-file /etc/seal/age.key
+sudo /usr/local/bin/seal broker check --json
+sudo /usr/local/bin/seal broker list --json
+
+# Root-gated broker execution & opt-in controller writes (`[bundles] allow_write = true`)
+sudo /usr/local/bin/seal broker run --only API_TOKEN acme-staging -- ./scripts/sync.sh
+sudo /usr/local/bin/seal broker exec secrets/staging/app.sops.json -- /usr/local/bin/tofu plan
+printf '%s' "$VALUE" | sudo /usr/local/bin/seal broker set secrets/staging/app.sops.json API_TOKEN
+sudo /usr/local/bin/seal broker unset secrets/staging/app.sops.json OLD_TOKEN --if-exists
+tofu output -json deliveries | sudo /usr/local/bin/seal broker deliver --json
+
+# List host broker profiles or repo bundles
 seal list
 seal list --bundles --repo /path/to/repo
 
 # Inspect secret key names only (zero decryption, safe for agents)
-seal keys umami
+seal keys acme-observability
 seal keys secrets/profiles/app.sops.json --json
 
 # Compare secret key names between two bundles or profiles (zero decryption, non-zero exit on drift)
@@ -68,7 +81,7 @@ seal --age-key-op-ref "op://Platform/sops-age-key/private key" run secrets/stagi
 # Check for or install a checksum-verified seal update (mise/Homebrew/Cargo installs print their manager command)
 seal update --check
 seal update
-seal update --version v0.6.0
+seal update --version v0.7.0
 
 # Generate shell completions (bash, zsh, fish, powershell)
 seal completions zsh
@@ -118,19 +131,19 @@ curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | 
 Pin a version or custom directory:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.6.0 SEAL_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://raw.githubusercontent.com/badmachines/seal/main/install.sh | SEAL_VERSION=v0.7.0 SEAL_INSTALL_DIR=/usr/local/bin sh
 ```
 
 ### 2. Via `mise` (recommended for pinned team & CI setups)
 
 ```sh
-mise use -g github:badmachines/seal@0.6.0
+mise use -g github:badmachines/seal@0.7.0
 ```
 
 ### 3. Via `cargo`
 
 ```sh
-cargo install --git https://github.com/badmachines/seal.git --tag v0.6.0 --locked
+cargo install --git https://github.com/badmachines/seal.git --tag v0.7.0 --locked
 ```
 
 ### Agent Skill (`SKILL.md`)
@@ -148,7 +161,7 @@ Point any coding agent or platform engineer at [`blueprint/`](https://github.com
 
 - **Track A (Repo):** Drop-in `.sops.yaml`, `.seal.toml`, `mise.toml`, and standalone `verify-sops-recipients.py` validator + unit tests.
 - **Track A + B (Repo + GitHub Actions CI):** Zero-secret PR gate (`sops-verify.yml`) and protected-Environment apply workflow (`infra-apply.yml`) with immutable plan SHA verification.
-- **Track A + B + C (+ Hardened Linux Hosts & Tailscale SSH):** 4-stage zero-lockout `ops` vs `dev` cutover runbook, declarative Tailscale SSH ACL + offline `tofu test` suite, and command-allowlisted root secret broker policy schema.
+- **Track A + B + C (+ Hardened Linux Hosts, `seal broker` & Track C+ `mcp-proxy`):** 1-command `sudo seal init --mode broker --user dev` host bootstrap, `/etc/seal/broker.toml` (`schema_version = 1`), 4-stage zero-lockout `ops` vs `dev` cutover runbook, declarative Tailscale SSH ACL + offline `tofu test` suite, and Track C+ local credential-injecting Streamable HTTP `mcp-proxy` units (Caddy + `mcp-grafana`) launched directly via `seal broker run`.
 
 ## Development
 
