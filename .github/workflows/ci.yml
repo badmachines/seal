@@ -44,13 +44,54 @@ jobs:
         run: |
           sh -n install.sh
           shellcheck install.sh
-      - name: Validate blueprint templates, tests, and public hygiene
+      - name: Validate blueprint templates, reusable workflows, and public hygiene
         run: |
           set -euo pipefail
           python3 -c 'import yaml' 2>/dev/null \
             || python3 -m pip install --quiet --user pyyaml
           python3 scripts/validate-blueprint.py
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  tofu-modules:
+    name: OpenTofu Modules & Workflow Lint (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install checksum-verified OpenTofu and actionlint
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+
+          TOFU_VERSION="1.12.3"
+          TOFU_ZIP="tofu_${TOFU_VERSION}_linux_amd64.zip"
+          TOFU_SHA256="46b48c3438c65cf479fc076c9281422ffa2f493548d1e813d154c835c5986a08"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/${TOFU_ZIP}" \
+            -o "${tmpdir}/${TOFU_ZIP}"
+          printf '%s  %s\n' "${TOFU_SHA256}" "${tmpdir}/${TOFU_ZIP}" | sha256sum -c -
+          unzip -qo "${tmpdir}/${TOFU_ZIP}" tofu -d "${tmpdir}"
+          sudo install -m 0755 "${tmpdir}/tofu" /usr/local/bin/tofu
+
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_TAR="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ACTIONLINT_TAR}" \
+            -o "${tmpdir}/${ACTIONLINT_TAR}"
+          printf '%s  %s\n' "${ACTIONLINT_SHA256}" "${tmpdir}/${ACTIONLINT_TAR}" | sha256sum -c -
+          tar -xzf "${tmpdir}/${ACTIONLINT_TAR}" -C "${tmpdir}" actionlint
+          sudo install -m 0755 "${tmpdir}/actionlint" /usr/local/bin/actionlint
+      - name: Check OpenTofu formatting
+        run: tofu fmt -check -recursive modules/
+      - name: Validate and test modules/tofu-tailscale-ops-ssh
+        run: |
+          set -euo pipefail
+          tofu -chdir=modules/tofu-tailscale-ops-ssh init -backend=false
+          tofu -chdir=modules/tofu-tailscale-ops-ssh validate
+          tofu -chdir=modules/tofu-tailscale-ops-ssh test
+      - name: Lint GitHub Actions workflows with actionlint
+        run: actionlint .github/workflows/*.yml
 
   test-macos:
     name: Tests (macOS)

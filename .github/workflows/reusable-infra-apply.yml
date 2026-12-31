@@ -1,0 +1,421 @@
+name: Reusable Sealed Infra Plan / Apply
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Protected GitHub Environment name (e.g. acme-staging, acme-prod)
+        required: true
+        type: string
+      bundle:
+        description: Repo-relative SOPS bundle path decrypted via seal run
+        required: true
+        type: string
+      working_directory:
+        description: Repo-relative OpenTofu working directory
+        required: false
+        type: string
+        default: "."
+      mode:
+        description: Execution mode (plan or apply)
+        required: false
+        type: string
+        default: plan
+      tofu_version:
+        description: Pinned OpenTofu release version without leading v (e.g. 1.12.3)
+        required: false
+        type: string
+        default: 1.12.3
+      sops_version:
+        description: Pinned SOPS release version without leading v (e.g. 3.13.3)
+        required: false
+        type: string
+        default: 3.13.3
+      op_version:
+        description: Pinned 1Password CLI release version without leading v (e.g. 2.44.0)
+        required: false
+        type: string
+        default: 2.44.0
+      seal_version:
+        description: Pinned badmachines/seal release tag (e.g. v0.8.0)
+        required: false
+        type: string
+        default: v0.8.0
+      secrets_dir:
+        description: Repo-relative directory scanned by seal verify --strict
+        required: false
+        type: string
+        default: secrets
+      plan_artifact_name:
+        description: Artifact name for the immutable OpenTofu plan file
+        required: false
+        type: string
+        default: tfplan
+      plan_sha256:
+        description: Expected SHA-256 hex digest of the immutable plan file (required in apply mode)
+        required: false
+        type: string
+        default: ""
+      tofu_extra_args:
+        description: Optional extra arguments passed safely to tofu plan/apply (parsed via shlex, never eval)
+        required: false
+        type: string
+        default: ""
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN:
+        description: Scoped read-only 1Password Service Account token for operational vault decryption
+        required: true
+      PLAN_ENCRYPTION_PASSPHRASE:
+        description: Optional passphrase to AES-256 encrypt the uploaded plan artifact in transit
+        required: false
+    outputs:
+      plan_sha256:
+        description: SHA-256 hex digest of the generated OpenTofu plan (set in plan mode)
+        value: ${{ jobs.infra.outputs.plan_sha256 }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  infra:
+    name: OpenTofu (${{ inputs.mode }} — ${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    outputs:
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+    env:
+      TF_IN_AUTOMATION: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate workflow inputs
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          BUNDLE: ${{ inputs.bundle }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          SECRETS_DIR: ${{ inputs.secrets_dir }}
+          PLAN_ARTIFACT_NAME: ${{ inputs.plan_artifact_name }}
+          PLAN_SHA256: ${{ inputs.plan_sha256 }}
+          TOFU_VERSION: ${{ inputs.tofu_version }}
+          SOPS_VERSION: ${{ inputs.sops_version }}
+          OP_VERSION: ${{ inputs.op_version }}
+          SEAL_VERSION: ${{ inputs.seal_version }}
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${MODE}" != "plan" && "${MODE}" != "apply" ]]; then
+            echo "Invalid mode (expected 'plan' or 'apply'): ${MODE}" >&2
+            exit 1
+          fi
+          if [[ -z "${OP_SERVICE_ACCOUNT_TOKEN}" ]]; then
+            echo "OP_SERVICE_ACCOUNT_TOKEN secret must be configured on the target GitHub Environment" >&2
+            exit 1
+          fi
+          if [[ ! "${SEAL_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid seal_version (expected ^v[0-9]+.[0-9]+.[0-9]+$): ${SEAL_VERSION}" >&2
+            exit 1
+          fi
+          for pair in "tofu_version:${TOFU_VERSION}" "sops_version:${SOPS_VERSION}" "op_version:${OP_VERSION}"; do
+            label="${pair%%:*}"
+            val="${pair#*:}"
+            if [[ ! "${val}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid ${label} (expected ^[0-9]+.[0-9]+.[0-9]+$): ${val}" >&2
+              exit 1
+            fi
+          done
+          if [[ -z "${BUNDLE}" || "${BUNDLE}" == /* || "${BUNDLE}" == -* || "/${BUNDLE}/" == *"/../"* ]]; then
+            echo "Invalid bundle path (must be a safe repo-relative path): ${BUNDLE}" >&2
+            exit 1
+          fi
+          if [[ ! "${BUNDLE}" =~ \.sops\.(json|yaml|yml)$ ]]; then
+            echo "Invalid bundle filename (must end with .sops.json, .sops.yaml, or .sops.yml): ${BUNDLE}" >&2
+            exit 1
+          fi
+          if [[ ! -f "${BUNDLE}" ]]; then
+            echo "Bundle file not found in repository: ${BUNDLE}" >&2
+            exit 1
+          fi
+          if [[ -z "${WORKING_DIRECTORY}" || "${WORKING_DIRECTORY}" == /* || "${WORKING_DIRECTORY}" == -* || "/${WORKING_DIRECTORY}/" == *"/../"* ]]; then
+            echo "Invalid working_directory (must be a safe repo-relative path): ${WORKING_DIRECTORY}" >&2
+            exit 1
+          fi
+          if [[ ! -d "${WORKING_DIRECTORY}" ]]; then
+            echo "Working directory not found in repository: ${WORKING_DIRECTORY}" >&2
+            exit 1
+          fi
+          if [[ -z "${SECRETS_DIR}" || "${SECRETS_DIR}" == /* || "${SECRETS_DIR}" == -* || "/${SECRETS_DIR}/" == *"/../"* ]]; then
+            echo "Invalid secrets_dir (must be a safe repo-relative path): ${SECRETS_DIR}" >&2
+            exit 1
+          fi
+          if [[ ! "${PLAN_ARTIFACT_NAME}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid plan_artifact_name (expected ^[A-Za-z0-9._-]+$): ${PLAN_ARTIFACT_NAME}" >&2
+            exit 1
+          fi
+          if [[ "${MODE}" == "apply" && ! "${PLAN_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "apply mode requires plan_sha256 as a 64-character lowercase SHA-256 hex digest" >&2
+            exit 1
+          fi
+
+      - name: Install verified seal, sops, op, and tofu
+        shell: bash
+        env:
+          SEAL_VERSION: ${{ inputs.seal_version }}
+          SOPS_VERSION: ${{ inputs.sops_version }}
+          OP_VERSION: ${{ inputs.op_version }}
+          TOFU_VERSION: ${{ inputs.tofu_version }}
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          case "${arch}" in
+            x86_64|amd64)
+              seal_target="x86_64-unknown-linux-musl"
+              go_arch="amd64"
+              ;;
+            aarch64|arm64)
+              seal_target="aarch64-unknown-linux-musl"
+              go_arch="arm64"
+              ;;
+            *)
+              echo "Unsupported Linux runner architecture: ${arch}" >&2
+              exit 1
+              ;;
+          esac
+
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+          mkdir -p "${HOME}/.local/bin"
+
+          lookup_sha256() {
+            local sums_file="$1"
+            local filename="$2"
+            awk -v f="${filename}" '
+              {
+                gsub(/\r$/, "", $0)
+                name = $2
+                sub(/^\*/, "", name)
+                if (name == f) {
+                  print $1
+                  exit
+                }
+              }
+            ' "${sums_file}"
+          }
+
+          # 1. seal (checksum-verified against release SHA256SUMS.txt)
+          seal_base="https://github.com/badmachines/seal/releases/download/${SEAL_VERSION}"
+          seal_archive="seal-${SEAL_VERSION}-${seal_target}.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 "${seal_base}/SHA256SUMS.txt" -o "${tmpdir}/seal.sums"
+          curl -fsSL --proto '=https' --tlsv1.2 "${seal_base}/${seal_archive}" -o "${tmpdir}/${seal_archive}"
+          seal_sha="$(lookup_sha256 "${tmpdir}/seal.sums" "${seal_archive}")"
+          [[ -n "${seal_sha}" ]] || { echo "Missing checksum for ${seal_archive}" >&2; exit 1; }
+          printf '%s  %s\n' "${seal_sha}" "${tmpdir}/${seal_archive}" | sha256sum -c -
+          tar -xzf "${tmpdir}/${seal_archive}" -C "${tmpdir}"
+          install -m 0755 "${tmpdir}/seal-${SEAL_VERSION}-${seal_target}/seal" "${HOME}/.local/bin/seal"
+
+          # 2. sops (checksum-verified against release checksums.txt)
+          sops_base="https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}"
+          sops_file="sops-v${SOPS_VERSION}.linux.${go_arch}"
+          curl -fsSL --proto '=https' --tlsv1.2 "${sops_base}/sops-v${SOPS_VERSION}.checksums.txt" -o "${tmpdir}/sops.sums"
+          curl -fsSL --proto '=https' --tlsv1.2 "${sops_base}/${sops_file}" -o "${tmpdir}/${sops_file}"
+          sops_sha="$(lookup_sha256 "${tmpdir}/sops.sums" "${sops_file}")"
+          [[ -n "${sops_sha}" ]] || { echo "Missing checksum for ${sops_file}" >&2; exit 1; }
+          printf '%s  %s\n' "${sops_sha}" "${tmpdir}/${sops_file}" | sha256sum -c -
+          install -m 0755 "${tmpdir}/${sops_file}" "${HOME}/.local/bin/sops"
+
+          # 3. 1Password CLI (GPG signature verified against pinned 1Password key fingerprint)
+          op_fpr="3FEF9748469ADBE15DA7CA80AC2D62742012EA22"
+          mkdir -m 0700 "${tmpdir}/gnupg"
+          curl -fsSL --proto '=https' --tlsv1.2 "https://downloads.1password.com/linux/keys/1password.asc" -o "${tmpdir}/1password.asc"
+          gpg --homedir "${tmpdir}/gnupg" --batch --quiet --import "${tmpdir}/1password.asc"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${go_arch}_v${OP_VERSION}.zip" \
+            -o "${tmpdir}/op.zip"
+          mkdir -p "${tmpdir}/op"
+          unzip -qo "${tmpdir}/op.zip" op op.sig -d "${tmpdir}/op"
+          if ! gpg --homedir "${tmpdir}/gnupg" --batch --status-fd=1 --verify "${tmpdir}/op/op.sig" "${tmpdir}/op/op" \
+            | grep -Eq "^\[GNUPG:\] VALIDSIG ${op_fpr} "; then
+            echo "1Password CLI GPG signature verification failed for fingerprint ${op_fpr}" >&2
+            exit 1
+          fi
+          install -m 0755 "${tmpdir}/op/op" "${HOME}/.local/bin/op"
+
+          # 4. OpenTofu (checksum-verified against release SHA256SUMS)
+          tofu_base="https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}"
+          tofu_zip="tofu_${TOFU_VERSION}_linux_${go_arch}.zip"
+          curl -fsSL --proto '=https' --tlsv1.2 "${tofu_base}/tofu_${TOFU_VERSION}_SHA256SUMS" -o "${tmpdir}/tofu.sums"
+          curl -fsSL --proto '=https' --tlsv1.2 "${tofu_base}/${tofu_zip}" -o "${tmpdir}/${tofu_zip}"
+          tofu_sha="$(lookup_sha256 "${tmpdir}/tofu.sums" "${tofu_zip}")"
+          [[ -n "${tofu_sha}" ]] || { echo "Missing checksum for ${tofu_zip}" >&2; exit 1; }
+          printf '%s  %s\n' "${tofu_sha}" "${tmpdir}/${tofu_zip}" | sha256sum -c -
+          unzip -qo "${tmpdir}/${tofu_zip}" tofu -d "${tmpdir}"
+          install -m 0755 "${tmpdir}/tofu" "${HOME}/.local/bin/tofu"
+
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify SOPS bundles before decrypting
+        shell: bash
+        env:
+          SECRETS_DIR: ${{ inputs.secrets_dir }}
+        run: |
+          set -euo pipefail
+          seal --version
+          seal verify --strict --secrets-dir "${SECRETS_DIR}" --json
+
+      - name: Generate immutable OpenTofu plan via seal run
+        id: plan
+        if: ${{ inputs.mode == 'plan' }}
+        shell: bash
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          BUNDLE: ${{ inputs.bundle }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          TOFU_EXTRA_ARGS: ${{ inputs.tofu_extra_args }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          args_file=""
+          plan_file="${RUNNER_TEMP}/tfplan"
+          trap 'rm -f "${args_file:-}"' EXIT
+          if [[ -n "${TOFU_EXTRA_ARGS}" ]]; then
+            args_file="$(mktemp)"
+            python3 -c '
+          import os, shlex, sys
+          tokens = shlex.split(os.environ.get("TOFU_EXTRA_ARGS", ""))
+          for tok in tokens:
+              if tok in ("-chdir", "-out") or tok.startswith(("-chdir=", "-out=")):
+                  sys.stderr.write(f"Forbidden flag in tofu_extra_args: {tok}\n")
+                  sys.exit(1)
+          if tokens:
+              sys.stdout.write("\0".join(tokens) + "\0")
+          ' > "${args_file}"
+            mapfile -d '' -t extra_args < "${args_file}"
+            rm -f "${args_file}"
+          fi
+
+          rm -f "${plan_file}"
+
+          # `seal run` strips OP_*, SOPS_*, AGE_*, SEAL_*, and INFISICAL_* before exec'ing tofu.
+          seal run "${BUNDLE}" -- tofu -chdir="${WORKING_DIRECTORY}" init -input=false -no-color
+          seal run "${BUNDLE}" -- tofu -chdir="${WORKING_DIRECTORY}" plan -input=false -no-color -out="${plan_file}" "${extra_args[@]}"
+
+          plan_sha256="$(sha256sum "${plan_file}" | awk '{print $1}')"
+          echo "plan_sha256=${plan_sha256}" >> "${GITHUB_OUTPUT}"
+          echo "Plan SHA-256: ${plan_sha256}"
+
+      - name: Stage plan artifact (encrypting if PLAN_ENCRYPTION_PASSPHRASE is set)
+        if: ${{ inputs.mode == 'plan' }}
+        shell: bash
+        env:
+          PLAN_ENCRYPTION_PASSPHRASE: ${{ secrets.PLAN_ENCRYPTION_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          plan_file="${RUNNER_TEMP}/tfplan"
+          stage_dir="${RUNNER_TEMP}/plan-artifact"
+          rm -rf "${stage_dir}"
+          mkdir -p "${stage_dir}"
+
+          if [[ -n "${PLAN_ENCRYPTION_PASSPHRASE}" ]]; then
+            gpg_home="$(mktemp -d)"
+            chmod 0700 "${gpg_home}"
+            trap 'rm -rf "${gpg_home}"' EXIT
+            printf '%s\n' "${PLAN_ENCRYPTION_PASSPHRASE}" | gpg --homedir "${gpg_home}" \
+              --batch --yes --quiet --pinentry-mode loopback \
+              --symmetric --cipher-algo AES256 --passphrase-fd 0 \
+              --output "${stage_dir}/tfplan.gpg" "${plan_file}"
+            rm -f "${plan_file}"
+            echo "Encrypted plan artifact with AES-256 before upload."
+          else
+            mv "${plan_file}" "${stage_dir}/tfplan"
+          fi
+
+      - name: Upload immutable plan artifact
+        if: ${{ inputs.mode == 'plan' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact_name }}
+          path: ${{ runner.temp }}/plan-artifact
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Download immutable plan artifact
+        if: ${{ inputs.mode == 'apply' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.plan_artifact_name }}
+          path: ${{ runner.temp }}/plan-artifact
+
+      - name: Decrypt and verify immutable plan SHA-256
+        if: ${{ inputs.mode == 'apply' }}
+        shell: bash
+        env:
+          PLAN_ENCRYPTION_PASSPHRASE: ${{ secrets.PLAN_ENCRYPTION_PASSPHRASE }}
+          EXPECTED_PLAN_SHA256: ${{ inputs.plan_sha256 }}
+        run: |
+          set -euo pipefail
+          stage_dir="${RUNNER_TEMP}/plan-artifact"
+          verified_plan="${RUNNER_TEMP}/tfplan-verified"
+          rm -f "${verified_plan}"
+
+          if [[ -f "${stage_dir}/tfplan.gpg" ]]; then
+            if [[ -z "${PLAN_ENCRYPTION_PASSPHRASE}" ]]; then
+              echo "Plan artifact is encrypted (tfplan.gpg) but PLAN_ENCRYPTION_PASSPHRASE secret is empty" >&2
+              exit 1
+            fi
+            gpg_home="$(mktemp -d)"
+            chmod 0700 "${gpg_home}"
+            trap 'rm -rf "${gpg_home}"' EXIT
+            printf '%s\n' "${PLAN_ENCRYPTION_PASSPHRASE}" | gpg --homedir "${gpg_home}" \
+              --batch --yes --quiet --pinentry-mode loopback \
+              --decrypt --passphrase-fd 0 \
+              --output "${verified_plan}" "${stage_dir}/tfplan.gpg"
+          elif [[ -f "${stage_dir}/tfplan" ]]; then
+            if [[ -n "${PLAN_ENCRYPTION_PASSPHRASE}" ]]; then
+              echo "PLAN_ENCRYPTION_PASSPHRASE is set but downloaded plan artifact is unencrypted" >&2
+              exit 1
+            fi
+            mv "${stage_dir}/tfplan" "${verified_plan}"
+          else
+            echo "Expected tfplan or tfplan.gpg inside downloaded artifact" >&2
+            exit 1
+          fi
+
+          rm -rf "${stage_dir}"
+          printf '%s  %s\n' "${EXPECTED_PLAN_SHA256}" "${verified_plan}" | sha256sum -c -
+
+      - name: Apply verified OpenTofu plan via seal run
+        if: ${{ inputs.mode == 'apply' }}
+        shell: bash
+        env:
+          OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+          BUNDLE: ${{ inputs.bundle }}
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          TOFU_EXTRA_ARGS: ${{ inputs.tofu_extra_args }}
+        run: |
+          set -euo pipefail
+          verified_plan="${RUNNER_TEMP}/tfplan-verified"
+          args_file=""
+          trap 'rm -f "${verified_plan}" "${args_file:-}"' EXIT
+
+          extra_args=()
+          if [[ -n "${TOFU_EXTRA_ARGS}" ]]; then
+            args_file="$(mktemp)"
+            python3 -c '
+          import os, shlex, sys
+          tokens = shlex.split(os.environ.get("TOFU_EXTRA_ARGS", ""))
+          for tok in tokens:
+              if tok in ("-chdir", "-out") or tok.startswith(("-chdir=", "-out=")):
+                  sys.stderr.write(f"Forbidden flag in tofu_extra_args: {tok}\n")
+                  sys.exit(1)
+          if tokens:
+              sys.stdout.write("\0".join(tokens) + "\0")
+          ' > "${args_file}"
+            mapfile -d '' -t extra_args < "${args_file}"
+            rm -f "${args_file}"
+          fi
+
+          # `seal run` strips OP_*, SOPS_*, AGE_*, SEAL_*, and INFISICAL_* before exec'ing tofu.
+          seal run "${BUNDLE}" -- tofu -chdir="${WORKING_DIRECTORY}" init -input=false -no-color
+          seal run "${BUNDLE}" -- tofu -chdir="${WORKING_DIRECTORY}" apply -input=false -no-color "${extra_args[@]}" "${verified_plan}"

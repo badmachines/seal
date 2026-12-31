@@ -23,9 +23,9 @@ flowchart TB
         ENV_B["secrets/{staging,prod}/*.sops.*"]
     end
 
-    subgraph CI["Track B: GitHub Actions"]
-        PR["PR Gate (sops-verify.yml)\nZero secrets: seal verify +\nverify-sops-recipients.py + gitleaks"]
-        APPLY["Protected Env (infra-apply.yml)\nRequired Reviewers + main only\nOP_SERVICE_ACCOUNT_TOKEN\nseal run -> tofu / ansible"]
+    subgraph CI["Track B: Reusable GitHub Actions"]
+        PR["PR Gate (reusable-verify.yml)\nZero secrets: seal verify --strict\n+ gitleaks"]
+        APPLY["Protected Env (reusable-infra-apply.yml)\nRequired Reviewers + main only\nOP_SERVICE_ACCOUNT_TOKEN\nseal run -> tofu"]
     end
 
     subgraph HOST["Track C: Hardened Linux Host / Agent Workbox"]
@@ -111,7 +111,7 @@ age-plugin-se keygen \
 | **Recipient format** | 67-char Bech32 (`age1tag1` + 59 chars, 33-byte compressed SEC-1 P-256 point) | 66-char Bech32 (`age1se1` + 59 chars, custom plugin HRP) |
 | **Linux `sops` encrypt / `seal set` / `seal rekey`** | **Works natively on Linux with zero plugins installed** (standard `filippo.io/age` tagged P-256 support in modern `sops` / `age`) | **Breaks on Linux!** `sops` tries to spawn `age-plugin-se` during encryption/rekeying, which only exists on macOS |
 | **macOS decryption** | Invokes `age-plugin-se` + Touch ID locally on the operator's Mac | Invokes `age-plugin-se` + Touch ID locally on the operator's Mac |
-| **`seal` & `verify-sops-recipients.py` validation** | Cryptographically validated (33-byte compressed P-256 point) | Accepted for migration compatibility; prefer migrating to `age1tag1...` |
+| **`seal verify --strict` validation** | Cryptographically validated (33-byte compressed P-256 point) | Accepted for migration compatibility; prefer migrating to `age1tag1...` |
 
 ### Mandatory Recovery Pairing Rule
 
@@ -120,8 +120,7 @@ backed up or migrated to a replacement Mac. Therefore:
 
 - **NEVER** encrypt any bundle solely to an `age1tag1...` recipient.
 - **ALWAYS** pair `age1tag1...` with the 1Password `&recovery` X25519 key in
-  `.sops.yaml` (enforced by `--mandatory-recipient` in
-  `verify-sops-recipients.py`).
+  `.sops.yaml` (enforced by `--require-recipient` in `seal verify --strict`).
 - When replacing a laptop: decrypt/rotate using `&recovery` from
   `<VAULT_TIER0>`, replace the old `age1tag1...` anchor in `.sops.yaml`, and
   run `sops rotate -i` (with SHA-256 plaintext parity verification) so the

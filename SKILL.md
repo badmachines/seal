@@ -57,12 +57,12 @@ seal verify --json  # encryption, sops.mac, .sops.yaml recipients, .seal.toml pa
 | Command | Purpose | Decrypts? |
 |---|---|---|
 | `seal check` | Verify `sops`/`age`/`op`, active age key source, `OP_SERVICE_ACCOUNT_TOKEN`, user config, `.sops.yaml`, `.seal.toml`, broker policy | No |
-| `seal init [--mode op\|file\|ambient\|broker] [...]` | Write `~/.config/seal/config.toml` or (as root with `--mode broker --user <USER>`) bootstrap `/etc/seal/broker.toml` + `visudo`-checked sudoers | No |
+| `seal init [--mode op\|file\|ambient\|broker\|repo] [...]` | Write `~/.config/seal/config.toml`, bootstrap repo IaC (`--mode repo`), or (as root with `--mode broker --user <USER>`) bootstrap `/etc/seal/broker.toml` + `visudo`-checked sudoers | No |
 | `seal broker <check\|list\|run\|exec\|set\|unset\|deliver>` | Root-gated broker: validate/list `/etc/seal/broker.toml`, run policy-allowlisted commands with privilege drop, or opt-in controller writes (`allow_write = true`) | `run`/`exec`/writes |
 | `seal list [--bundles]` | List host broker profiles (default) or repo SOPS bundles (`--bundles`) | No |
 | `seal keys <bundle\|profile>` | Print secret key names only for a bundle path or broker profile | No |
 | `seal diff <left> <right>` | Compare key names between two bundles/profiles (exits non-zero on drift) | No |
-| `seal verify [paths...]` | Check encryption, `sops.mac`, `.sops.yaml` recipients, and (when `[paths...]` omitted) `.seal.toml` parity | No |
+| `seal verify [--strict] [--secrets-dir <dir>] [--require-recipient <key>] [paths...]` | Check encryption, `sops.mac`, `.sops.yaml` recipients, `.seal.toml` parity, and (with `--strict`) stray files/symlinks + 100% encrypted nested leaves | No |
 | `seal set <bundle> <KEY> [--stdin \| --value-file <path>] [--raw]` | Encrypt and write a key (creates new bundle if absent; idempotent) | Existing only |
 | `seal import-op <bundle> <KEY> <op://vault/item/field>` | Pipe a 1Password secret directly into a bundle without touching disk | Existing only |
 | `seal deliver` | Read `{ "bundle": { "KEY": "value" } }` JSON from stdin into existing bundles (idempotent) | Yes |
@@ -155,8 +155,10 @@ accidental private key material.
 
 ## Full Org & Infrastructure Blueprint
 
-When adopting `seal` across a new repository, CI pipeline, or hardened Linux
-fleet, follow `https://github.com/badmachines/seal/tree/main/blueprint`
-(Track A repo, Track B CI, Track C `sudo seal init --mode broker --user dev` +
-`ops` cutover + Tailscale SSH ACL, and Track C+ local credential-injecting
-Streamable HTTP `mcp-proxy` via `seal broker run` + controller `allow_write`).
+Adopt `seal` across any repository, CI pipeline, or hardened Linux fleet via
+`https://github.com/badmachines/seal/tree/main/blueprint` in 4 versioned steps:
+
+1. `seal init --mode repo` (generates `.sops.yaml`, `.seal.toml`, `mise.toml`, PR gate)
+2. `uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0` (6-line zero-secret PR gate) & `reusable-infra-apply.yml@v0.8.0`
+3. `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"` (10-line Tailscale `ops`/`dev` SSH policy)
+4. `sudo seal init --mode broker --user dev` (Track C host broker + Track C+ `mcp-proxy`)
