@@ -235,8 +235,11 @@ jobs:
             -o "${tmpdir}/op.zip"
           mkdir -p "${tmpdir}/op"
           unzip -qo "${tmpdir}/op.zip" op op.sig -d "${tmpdir}/op"
-          if ! gpg --homedir "${tmpdir}/gnupg" --batch --status-fd=1 --verify "${tmpdir}/op/op.sig" "${tmpdir}/op/op" \
-            | grep -Eq "^\[GNUPG:\] VALIDSIG ${op_fpr} "; then
+          gpg_status="$(
+            gpg --homedir "${tmpdir}/gnupg" --batch --status-fd=1 \
+              --verify "${tmpdir}/op/op.sig" "${tmpdir}/op/op"
+          )"
+          if ! printf '%s\n' "${gpg_status}" | grep -E "^\[GNUPG:\] VALIDSIG ${op_fpr} " >/dev/null; then
             echo "1Password CLI GPG signature verification failed for fingerprint ${op_fpr}" >&2
             exit 1
           fi
@@ -282,14 +285,71 @@ jobs:
           if [[ -n "${TOFU_EXTRA_ARGS}" ]]; then
             args_file="$(mktemp)"
             python3 -c '
-          import os, shlex, sys
+          import os, pathlib, re, shlex, sys
+
+          def fail(msg: str) -> None:
+              sys.stderr.write(f"Invalid tofu_extra_args (plan): {msg}\n")
+              sys.exit(1)
+
+          def check_rel_path(val: str) -> None:
+              if not val or val.startswith(("/", "-")) or "\n" in val or "\r" in val:
+                  fail(f"var-file must be a safe repo-relative path: {val!r}")
+              parts = pathlib.PurePosixPath(val).parts
+              if not parts or ".." in parts:
+                  fail(f"var-file must not escape repository: {val!r}")
+
+          def check_value(flag: str, val: str) -> None:
+              if not val:
+                  fail(f"{flag} requires a non-empty value")
+              if flag == "-var":
+                  if not re.match(r"^[A-Za-z_][A-Za-z0-9_-]*=", val):
+                      fail(f"-var value must be NAME=VALUE: {val!r}")
+              elif flag == "-var-file":
+                  check_rel_path(val)
+              elif flag in ("-target", "-exclude", "-replace"):
+                  if val.startswith("-"):
+                      fail(f"{flag} value must not start with -: {val!r}")
+              elif flag == "-parallelism":
+                  if not re.fullmatch(r"[1-9][0-9]*", val):
+                      fail(f"-parallelism must be a positive integer: {val!r}")
+              elif flag == "-lock-timeout":
+                  if not re.fullmatch(r"(?:[0-9]+(?:ns|us|µs|ms|s|m|h))+", val):
+                      fail(f"-lock-timeout must be a Go duration (e.g. 30s, 2m): {val!r}")
+
+          EXACT = {"-refresh=false", "-refresh-only", "-compact-warnings", "-concise"}
+          VALUE_FLAGS = {"-var", "-var-file", "-target", "-exclude", "-replace", "-parallelism", "-lock-timeout"}
+
           tokens = shlex.split(os.environ.get("TOFU_EXTRA_ARGS", ""))
-          for tok in tokens:
-              if tok in ("-chdir", "-out") or tok.startswith(("-chdir=", "-out=")):
-                  sys.stderr.write(f"Forbidden flag in tofu_extra_args: {tok}\n")
-                  sys.exit(1)
-          if tokens:
-              sys.stdout.write("\0".join(tokens) + "\0")
+          validated: list[str] = []
+          idx = 0
+          while idx < len(tokens):
+              tok = tokens[idx]
+              if tok.startswith("--"):
+                  fail(f"double-dash flags are disallowed (use single-dash allowlisted flags): {tok!r}")
+              if tok in EXACT:
+                  validated.append(tok)
+                  idx += 1
+                  continue
+              if "=" in tok:
+                  flag, val = tok.split("=", 1)
+                  if flag not in VALUE_FLAGS:
+                      fail(f"flag not in plan allowlist: {flag!r}")
+                  check_value(flag, val)
+                  validated.append(tok)
+                  idx += 1
+                  continue
+              if tok in VALUE_FLAGS:
+                  if idx + 1 >= len(tokens):
+                      fail(f"{tok} requires a following value")
+                  val = tokens[idx + 1]
+                  check_value(tok, val)
+                  validated.append(f"{tok}={val}")
+                  idx += 2
+                  continue
+              fail(f"argument not in plan allowlist: {tok!r}")
+
+          if validated:
+              sys.stdout.write("\0".join(validated) + "\0")
           ' > "${args_file}"
             mapfile -d '' -t extra_args < "${args_file}"
             rm -f "${args_file}"
@@ -403,14 +463,54 @@ jobs:
           if [[ -n "${TOFU_EXTRA_ARGS}" ]]; then
             args_file="$(mktemp)"
             python3 -c '
-          import os, shlex, sys
+          import os, re, shlex, sys
+
+          def fail(msg: str) -> None:
+              sys.stderr.write(f"Invalid tofu_extra_args (apply): {msg}\n")
+              sys.exit(1)
+
+          def check_value(flag: str, val: str) -> None:
+              if flag == "-parallelism":
+                  if not re.fullmatch(r"[1-9][0-9]*", val):
+                      fail(f"-parallelism must be a positive integer: {val!r}")
+              elif flag == "-lock-timeout":
+                  if not re.fullmatch(r"(?:[0-9]+(?:ns|us|µs|ms|s|m|h))+", val):
+                      fail(f"-lock-timeout must be a Go duration (e.g. 30s, 2m): {val!r}")
+
+          EXACT = {"-compact-warnings", "-concise", "-suppress-forget-errors"}
+          VALUE_FLAGS = {"-parallelism", "-lock-timeout"}
+
           tokens = shlex.split(os.environ.get("TOFU_EXTRA_ARGS", ""))
-          for tok in tokens:
-              if tok in ("-chdir", "-out") or tok.startswith(("-chdir=", "-out=")):
-                  sys.stderr.write(f"Forbidden flag in tofu_extra_args: {tok}\n")
-                  sys.exit(1)
-          if tokens:
-              sys.stdout.write("\0".join(tokens) + "\0")
+          validated: list[str] = []
+          idx = 0
+          while idx < len(tokens):
+              tok = tokens[idx]
+              if tok.startswith("--"):
+                  fail(f"double-dash flags are disallowed (use single-dash allowlisted flags): {tok!r}")
+              if tok in EXACT:
+                  validated.append(tok)
+                  idx += 1
+                  continue
+              if "=" in tok:
+                  flag, val = tok.split("=", 1)
+                  if flag not in VALUE_FLAGS:
+                      fail(f"flag not in apply allowlist: {flag!r}")
+                  check_value(flag, val)
+                  validated.append(tok)
+                  idx += 1
+                  continue
+              if tok in VALUE_FLAGS:
+                  if idx + 1 >= len(tokens):
+                      fail(f"{tok} requires a following value")
+                  val = tokens[idx + 1]
+                  check_value(tok, val)
+                  validated.append(f"{tok}={val}")
+                  idx += 2
+                  continue
+              fail(f"argument not in apply allowlist: {tok!r}")
+
+          if validated:
+              sys.stdout.write("\0".join(validated) + "\0")
           ' > "${args_file}"
             mapfile -d '' -t extra_args < "${args_file}"
             rm -f "${args_file}"

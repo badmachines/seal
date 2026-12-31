@@ -29,19 +29,22 @@ run "with_controller_standalone_invariants" {
     error_message = "tailscale_acl.this[0].acl must match output.policy_json."
   }
 
-  # Admin reaches controller and every workbox tag as ops/dev, never root.
+  # Admin member logins reach controller and every workbox tag as ops/dev, never root
+  # (using concrete member logins instead of group:* per Tailscale #11790).
   assert {
-    condition = alltrue([
-      for tag in concat([var.controller_tag], var.workbox_tags) : anytrue([
-        for test in output.ssh_tests :
-        test.src == var.admin_group &&
-        toset(test.dst) == toset([tag]) &&
-        contains(test.accept, var.ops_user) &&
-        contains(test.accept, var.dev_user) &&
-        contains(test.deny, "root")
-      ])
-    ])
-    error_message = "group:admin must reach controller and every workbox tag as ops/dev, never root."
+    condition = alltrue(flatten([
+      for member in var.admin_members : [
+        for tag in concat([var.controller_tag], var.workbox_tags) : anytrue([
+          for test in output.ssh_tests :
+          test.src == member &&
+          toset(test.dst) == toset([tag]) &&
+          contains(test.accept, var.ops_user) &&
+          contains(test.accept, var.dev_user) &&
+          contains(test.deny, "root")
+        ])
+      ]
+    ]))
+    error_message = "Every admin member must reach controller and every workbox tag as ops/dev, never root."
   }
 
   # Controller reaches every workbox tag strictly as ops, never dev or root.
@@ -110,7 +113,7 @@ run "with_controller_standalone_invariants" {
     error_message = "No Tailscale SSH rule may ever grant access as root."
   }
 
-  # Break-glass port 2222 restricted to admin_group and controller_tag.
+  # Break-glass port 2222 restricted to admin_group and controller_tag, and accept network tests set proto = "tcp".
   assert {
     condition = !anytrue([
       for grant in output.acl_rules :
@@ -119,6 +122,19 @@ run "with_controller_standalone_invariants" {
       !contains(grant.src, var.controller_tag)
     ])
     error_message = "Break-glass port must only be granted to admin_group and controller_tag."
+  }
+
+  assert {
+    condition = alltrue([
+      for tag in var.workbox_tags : anytrue([
+        for test in output.policy.tests :
+        test.src == var.controller_tag &&
+        try(test.proto, "") == "tcp" &&
+        contains(try(test.accept, []), "${tag}:22") &&
+        contains(try(test.accept, []), "${tag}:${var.break_glass_ssh_port}")
+      ])
+    ])
+    error_message = "Controller network accept tests must explicitly set proto = 'tcp' (Tailscale #5212)."
   }
 }
 
@@ -177,7 +193,7 @@ run "ci_only_without_controller_mode" {
   assert {
     condition = anytrue([
       for test in output.ssh_tests :
-      test.src == var.admin_group &&
+      test.src == "admin@example.com" &&
       toset(test.dst) == toset(["tag:workbox"]) &&
       contains(test.accept, var.ops_user) &&
       contains(test.deny, "root")
@@ -204,11 +220,50 @@ run "ci_only_without_controller_mode" {
   }
 }
 
+run "ops_only_without_dev_user" {
+  command = plan
+
+  variables {
+    dev_user   = null
+    manage_acl = true
+  }
+
+  assert {
+    condition = alltrue([
+      for rule in output.ssh_rules : toset(rule.users) == toset([var.ops_user])
+    ])
+    error_message = "When dev_user = null, SSH rules must grant only ops_user."
+  }
+
+  assert {
+    condition = anytrue([
+      for test in output.ssh_tests :
+      test.src == "admin@example.com" &&
+      toset(test.dst) == toset(["tag:workbox"]) &&
+      toset(test.accept) == toset([var.ops_user]) &&
+      contains(test.deny, "root")
+    ])
+    error_message = "When dev_user = null, admin ssh_tests must accept only ops_user and deny root."
+  }
+}
+
 run "rejects_root_as_ops_user" {
   command = plan
 
   variables {
     ops_user = "root"
+  }
+
+  expect_failures = [
+    var.ops_user,
+  ]
+}
+
+run "rejects_autogroup_nonroot_as_ops_user" {
+  command = plan
+
+  variables {
+    ops_user = "autogroup:nonroot"
   }
 
   expect_failures = [
@@ -228,7 +283,19 @@ run "rejects_root_as_dev_user" {
   ]
 }
 
-run "rejects_controller_inside_workbox_tags" {
+run "rejects_padded_root_as_dev_user" {
+  command = plan
+
+  variables {
+    dev_user = " root "
+  }
+
+  expect_failures = [
+    var.dev_user,
+  ]
+}
+
+run "rejects_controller_inside_workbox_tags_standalone" {
   command = plan
 
   variables {
@@ -240,6 +307,50 @@ run "rejects_controller_inside_workbox_tags" {
   expect_failures = [
     check.policy_invariants,
     tailscale_acl.this,
+    output.ssh_rules,
+    output.acl_rules,
+    output.ssh_tests,
+    output.tag_owners,
+    output.policy,
+    output.policy_json,
+  ]
+}
+
+run "rejects_controller_inside_workbox_tags_composition" {
+  command = plan
+
+  variables {
+    controller_tag = "tag:controller"
+    workbox_tags   = ["tag:controller", "tag:workbox"]
+    manage_acl     = false
+  }
+
+  expect_failures = [
+    check.policy_invariants,
+    output.ssh_rules,
+    output.acl_rules,
+    output.ssh_tests,
+    output.tag_owners,
+    output.policy,
+    output.policy_json,
+  ]
+}
+
+run "rejects_same_ops_and_dev_user_composition" {
+  command = plan
+
+  variables {
+    ops_user   = "ops"
+    dev_user   = "ops"
+    manage_acl = false
+  }
+
+  expect_failures = [
+    check.policy_invariants,
+    output.ssh_rules,
+    output.ssh_tests,
+    output.policy,
+    output.policy_json,
   ]
 }
 

@@ -1,7 +1,7 @@
 # Declarative Tailscale SSH & break-glass ACL policy for ops/dev privilege separation.
 #
 # Security invariants enforced declaratively and verified by `tests/ops_ssh_acl.tftest.hcl`:
-#   1. `admin_group` may SSH as `ops_user` or `dev_user` to all managed tags — NEVER `root`.
+#   1. `admin_group` may SSH as `ops_user` (and optional `dev_user`) to all managed tags — NEVER `root`.
 #   2. When `controller_tag` is set, `controller_tag` may SSH strictly as `ops_user` to
 #      `workbox_tags` ONLY — NEVER as `root`, NEVER as `dev_user`, and NEVER to itself.
 #   3. No workbox tag may SSH to `controller_tag` or to another workbox tag.
@@ -9,8 +9,14 @@
 #      `admin_group` (to all managed tags) and optional `controller_tag` (to `workbox_tags`).
 
 locals {
-  has_controller   = var.controller_tag != null
-  all_managed_tags = local.has_controller ? concat([var.controller_tag], var.workbox_tags) : var.workbox_tags
+  has_controller          = var.controller_tag != null
+  all_managed_tags        = local.has_controller ? concat([var.controller_tag], var.workbox_tags) : var.workbox_tags
+  controller_tags         = local.has_controller ? [var.controller_tag] : []
+  controller_workbox_tags = local.has_controller ? var.workbox_tags : []
+
+  admin_ssh_users         = var.dev_user != null ? [var.ops_user, var.dev_user] : [var.ops_user]
+  denied_all_users        = var.dev_user != null ? [var.ops_user, var.dev_user, "root"] : [var.ops_user, "root"]
+  controller_denied_users = var.dev_user != null ? [var.dev_user, "root"] : ["root"]
 
   groups = {
     (var.admin_group) = var.admin_members
@@ -22,12 +28,12 @@ locals {
 
   ssh_rules = concat(
     [
-      # Human administrators reach controller (if present) and all workboxes as ops or dev (never root).
+      # Human administrators reach controller (if present) and all workboxes as ops (and optional dev), never root.
       {
         action = "accept"
         src    = [var.admin_group]
         dst    = local.all_managed_tags
-        users  = [var.ops_user, var.dev_user]
+        users  = local.admin_ssh_users
       },
     ],
     local.has_controller ? [
@@ -60,25 +66,25 @@ locals {
     ] : [],
   )
 
-  controller_tags         = local.has_controller ? [var.controller_tag] : []
-  controller_workbox_tags = local.has_controller ? var.workbox_tags : []
-
   ssh_tests = concat(
-    # Human admins reach every managed tag as ops/dev, never root.
-    [
-      for tag in local.all_managed_tags : {
-        src    = var.admin_group
-        dst    = [tag]
-        accept = [var.ops_user, var.dev_user]
-        deny   = ["root"]
-      }
-    ],
+    # Human admin members reach every managed tag as ops (and optional dev), never root.
+    # Uses member logins instead of `group:*` to avoid Tailscale policy engine issue #11790.
+    flatten([
+      for member in var.admin_members : [
+        for tag in local.all_managed_tags : {
+          src    = member
+          dst    = [tag]
+          accept = local.admin_ssh_users
+          deny   = ["root"]
+        }
+      ]
+    ]),
     # Controller CANNOT SSH to itself as ops, dev, or root.
     [
       for ctrl in local.controller_tags : {
         src  = ctrl
         dst  = [ctrl]
-        deny = [var.ops_user, var.dev_user, "root"]
+        deny = local.denied_all_users
       }
     ],
     # Controller reaches every workbox tag strictly as ops, never dev or root.
@@ -87,7 +93,7 @@ locals {
         src    = var.controller_tag
         dst    = [tag]
         accept = [var.ops_user]
-        deny   = [var.dev_user, "root"]
+        deny   = local.controller_denied_users
       }
     ],
     # No workbox tag may SSH to the controller as ops, dev, or root.
@@ -95,7 +101,7 @@ locals {
       for tag in local.controller_workbox_tags : {
         src  = tag
         dst  = [var.controller_tag]
-        deny = [var.ops_user, var.dev_user, "root"]
+        deny = local.denied_all_users
       }
     ],
     # No lateral workbox-to-workbox SSH under any user role.
@@ -103,15 +109,17 @@ locals {
       for tag in var.workbox_tags : {
         src  = tag
         dst  = var.workbox_tags
-        deny = [var.ops_user, var.dev_user, "root"]
+        deny = local.denied_all_users
       }
     ],
   )
 
   network_tests = concat(
+    # Explicitly scope accept tests to `proto = "tcp"` to match TCP-only grants (Tailscale #5212).
     [
       for tag in local.controller_workbox_tags : {
         src    = var.controller_tag
+        proto  = "tcp"
         accept = ["${tag}:22", "${tag}:${var.break_glass_ssh_port}"]
         deny   = ["${var.controller_tag}:22", "${var.controller_tag}:${var.break_glass_ssh_port}"]
       }
@@ -147,7 +155,7 @@ locals {
 
 check "policy_invariants" {
   assert {
-    condition     = var.ops_user != var.dev_user
+    condition     = var.dev_user == null || var.ops_user != var.dev_user
     error_message = "dev_user must be distinct from ops_user."
   }
 
@@ -164,7 +172,7 @@ resource "tailscale_acl" "this" {
 
   lifecycle {
     precondition {
-      condition     = var.ops_user != var.dev_user
+      condition     = var.dev_user == null || var.ops_user != var.dev_user
       error_message = "dev_user must be distinct from ops_user."
     }
 

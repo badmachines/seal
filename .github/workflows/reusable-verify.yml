@@ -45,7 +45,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ inputs.run_gitleaks && 0 || 1 }}
+          fetch-depth: ${{ !inputs.run_gitleaks && 1 || 0 }}
 
       - name: Validate workflow inputs
         shell: bash
@@ -130,7 +130,9 @@ jobs:
           fi
 
           if [[ -n "${REQUIRE_RECIPIENTS}" ]]; then
-            IFS=',' read -r -a raw_recipients <<< "${REQUIRE_RECIPIENTS}"
+            normalized="${REQUIRE_RECIPIENTS//$'\n'/,}"
+            IFS=',' read -r -a raw_recipients <<< "${normalized}"
+            recipient_count=0
             for item in "${raw_recipients[@]}"; do
               trimmed="${item#"${item%%[![:space:]]*}"}"
               trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
@@ -142,7 +144,12 @@ jobs:
                 exit 1
               fi
               args+=(--require-recipient "${trimmed}")
+              recipient_count=$((recipient_count + 1))
             done
+            if [[ "${recipient_count}" -eq 0 ]]; then
+              echo "Invalid require_recipients: non-empty input yielded zero recipients" >&2
+              exit 1
+            fi
           fi
 
           seal "${args[@]}"

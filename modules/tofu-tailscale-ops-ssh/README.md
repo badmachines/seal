@@ -56,8 +56,8 @@ resource "tailscale_acl" "main" {
 | `admin_group` | `string` | `"group:admin"` | Tailscale admin group name |
 | `controller_tag` | `string` | `null` | Optional persistent controller tag (`null` for CI-only orgs) |
 | `workbox_tags` | `list(string)` | `["tag:workbox"]` | Managed workbox/server tags |
-| `ops_user` | `string` | `"ops"` | Dedicated non-root admin Unix user |
-| `dev_user` | `string` | `"dev"` | Unprivileged interactive/agent Unix user |
+| `ops_user` | `string` | `"ops"` | Dedicated non-root admin Unix user (POSIX username; no `root`/`autogroup:*`) |
+| `dev_user` | `string` | `"dev"` | Optional unprivileged interactive/agent Unix user (`null` for ops-only hosts) |
 | `break_glass_ssh_port` | `number` | `2222` | Break-glass OpenSSH TCP port |
 | `manage_acl` | `bool` | `false` | Create `tailscale_acl.this` directly when `true` |
 
