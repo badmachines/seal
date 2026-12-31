@@ -514,6 +514,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "getrandom",
+ "libc",
  "regex",
  "rpassword",
  "serde",

@@ -3,6 +3,7 @@
 
 pub(crate) mod age_keys;
 pub(crate) mod atomic_fs;
+pub mod broker;
 pub mod config;
 pub mod error;
 pub mod exec;

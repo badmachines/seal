@@ -48,7 +48,7 @@ pub const SESSION_EXACT_NAMES: &[&str] = &[
 
 /// Environment variable prefixes owned by the interactive shell/session or
 /// dynamic loader.
-pub const SESSION_PREFIXES: &[&str] = &["XDG_", "LC_", "BASH_FUNC_", "DYLD_"];
+pub const SESSION_PREFIXES: &[&str] = &["XDG_", "LC_", "BASH_FUNC_", "DYLD_", "LD_"];
 
 /// A validated secret environment variable name (`[A-Za-z_][A-Za-z0-9_]*`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
