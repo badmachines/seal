@@ -158,7 +158,7 @@ accidental private key material.
 Onboard any client repo in 5 versioned steps (`https://github.com/badmachines/seal/blob/main/blueprint/RECIPE.md`):
 
 1. `seal init --mode repo` (generates `.sops.yaml`, `.seal.toml`, `mise.toml`, `secrets/.gitkeep`, PR gate)
-2. `uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.1` (6-line zero-secret PR gate)
-3. `uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1` (protected-env CI apply; SA or 1Password OIDC)
-4. `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.1"` (Tailscale ACL)
+2. `uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.2` (6-line zero-secret PR gate)
+3. `uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.2` (protected-env CI apply; SA or 1Password OIDC)
+4. `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.2"` (Tailscale ACL)
 5. `sudo /usr/local/bin/seal init --mode broker --user dev` (optional Track C host broker + `mcp-proxy`)

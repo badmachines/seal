@@ -134,6 +134,7 @@ REQUIRED_CADDYFILE_DIRECTIVES = (
 REQUIRED_VERIFY_INPUTS = frozenset(
     {
         "seal_version",
+        "runs_on",
         "strict",
         "secrets_dir",
         "require_recipients",
@@ -152,6 +153,7 @@ REQUIRED_APPLY_INPUTS = frozenset(
         "sops_version",
         "op_version",
         "seal_version",
+        "runs_on",
         "plan_artifact_name",
         "plan_sha256",
         "tofu_extra_args",

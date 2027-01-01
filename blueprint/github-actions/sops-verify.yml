@@ -14,8 +14,10 @@ permissions:
 
 jobs:
   verify:
-    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.1
+    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.2
     with:
       strict: true
       secrets_dir: secrets
       run_gitleaks: true
+      # Optional: run on self-hosted runners instead of ubuntu-latest.
+      # runs_on: self-hosted
