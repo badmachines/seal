@@ -135,10 +135,14 @@ backed up or migrated to a replacement Mac. Therefore:
 - **GitHub Actions:** Never put `AGE-SECRET-KEY-1...` in GitHub Actions
   secrets. Prefer **OIDC Workload Identity Federation** (`id-token: write`) for
   cloud/tailnet/registry authentication first. Where SOPS bundle decryption is
-  required in CI (e.g., centralized `infra-apply.yml`), place a scoped
-  read-only `OP_SERVICE_ACCOUNT_TOKEN` inside a branch-protected,
-  reviewer-gated GitHub **Environment** and let `seal` fetch the `age` key
-  into zeroized memory on demand.
+  required in CI (e.g., `reusable-infra-apply.yml`), use either:
+  - **1Password Credential Broker (Workload Identity OIDC):** binds a 1Password
+    Environment (containing only `SOPS_AGE_KEY`) to the exact GitHub repo,
+    branch, and Environment via OIDC plus `OP_INTEGRATION_KEY` (no `op` CLI
+    needed in CI; `SEAL_AGE_KEY_FILE` is removed on step exit), OR
+  - **Service Account mode:** a scoped read-only `OP_SERVICE_ACCOUNT_TOKEN`
+    inside a branch-protected, reviewer-gated GitHub **Environment**, letting
+    `seal` fetch the `age` key into zeroized memory on demand.
 - **Linux Controller Hosts:** Replace any on-disk controller `age` key with a
   root-only `0400 root:root` `OP_SERVICE_ACCOUNT_TOKEN` file consumed solely by
   the root broker, which fetches the `<VAULT_OPS>` `age` key into root RAM via

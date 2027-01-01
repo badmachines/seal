@@ -155,6 +155,8 @@ REQUIRED_APPLY_INPUTS = frozenset(
         "plan_artifact_name",
         "plan_sha256",
         "tofu_extra_args",
+        "op_workload_id",
+        "op_environment_id",
     }
 )
 
@@ -226,8 +228,14 @@ def _check_reusable_contract(
         if missing:
             errors.append(f"{rel}: missing required inputs: {missing}")
         secrets = wf_call.get("secrets")
-        if not isinstance(secrets, dict) or "OP_SERVICE_ACCOUNT_TOKEN" not in secrets:
-            errors.append(f"{rel}: must declare OP_SERVICE_ACCOUNT_TOKEN secret")
+        if (
+            not isinstance(secrets, dict)
+            or "OP_SERVICE_ACCOUNT_TOKEN" not in secrets
+            or "OP_INTEGRATION_KEY" not in secrets
+        ):
+            errors.append(
+                f"{rel}: must declare OP_SERVICE_ACCOUNT_TOKEN and OP_INTEGRATION_KEY secrets"
+            )
 
 
 def _check_workflow_run_injections(
