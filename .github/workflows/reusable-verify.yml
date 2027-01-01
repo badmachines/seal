@@ -4,10 +4,15 @@ on:
   workflow_call:
     inputs:
       seal_version:
-        description: Pinned badmachines/seal release tag (e.g. v0.8.1)
+        description: Pinned badmachines/seal release tag (e.g. v0.8.2)
         required: false
         type: string
-        default: v0.8.1
+        default: v0.8.2
+      runs_on:
+        description: GitHub Actions runner label (e.g. ubuntu-latest or a self-hosted runner)
+        required: false
+        type: string
+        default: ubuntu-latest
       strict:
         description: Enable strict stray-file, symlink, and 100%-encrypted-leaf checks
         required: false
@@ -40,7 +45,7 @@ permissions:
 jobs:
   verify:
     name: Verify SOPS Bundles & Secret Hygiene
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs_on }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

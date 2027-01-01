@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   verify:
-    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.1
+    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.2
     with:
       strict: true
       secrets_dir: secrets
@@ -80,7 +80,7 @@ reviewers** on `prod`, and scoped read-only `OP_SERVICE_ACCOUNT_TOKEN`:
 ```yaml
 jobs:
   plan:
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.2
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
@@ -93,7 +93,7 @@ jobs:
   apply:
     needs: plan
     if: github.ref == 'refs/heads/main'
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.2
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
@@ -125,7 +125,7 @@ Consume the versioned OpenTofu module directly from Git (no HCL copied):
 
 ```hcl
 module "ops_ssh" {
-  source        = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.1"
+  source        = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.2"
   admin_members = ["admin@example.com"]
   workbox_tags  = ["tag:staging", "tag:prod"]
 }
@@ -162,7 +162,7 @@ subcommands only. Then customize and verify:
 
 ## Upgrading Across N Clients
 
-Bump a single tag (`@v0.8.1` → `@v0.9.0`, `?ref=v0.8.1` → `?ref=v0.9.0`, and
+Bump a single tag (`@v0.8.2` → `@v0.9.0`, `?ref=v0.8.2` → `?ref=v0.9.0`, and
 `mise.toml`) via Renovate/Dependabot PRs across all client repos, and run
 `seal update` on developer laptops. See [architecture.md](architecture.md) for
 the full threat model and security rationale.

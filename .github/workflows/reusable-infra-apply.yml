@@ -37,10 +37,15 @@ on:
         type: string
         default: 2.44.0
       seal_version:
-        description: Pinned badmachines/seal release tag (e.g. v0.8.1)
+        description: Pinned badmachines/seal release tag (e.g. v0.8.2)
         required: false
         type: string
-        default: v0.8.1
+        default: v0.8.2
+      runs_on:
+        description: GitHub Actions runner label (e.g. ubuntu-latest or a self-hosted runner)
+        required: false
+        type: string
+        default: ubuntu-latest
       op_workload_id:
         description: Optional 1Password Credential Broker Workload ID (OP_WORKLOAD_ID, Workload Identity OIDC mode)
         required: false
@@ -93,7 +98,7 @@ permissions:
 jobs:
   infra:
     name: OpenTofu (${{ inputs.mode }} — ${{ inputs.environment }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs_on }}
     environment: ${{ inputs.environment }}
     outputs:
       plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}

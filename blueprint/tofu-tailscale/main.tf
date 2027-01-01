@@ -4,7 +4,7 @@
 # persistent controller host, or set `manage_acl = false` to compose into an existing ACL.
 
 module "ops_ssh" {
-  source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.1"
+  source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.2"
 
   admin_members  = ["<ADMIN_EMAIL>"]
   controller_tag = "tag:controller"

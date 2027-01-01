@@ -31,13 +31,15 @@ concurrency:
 
 jobs:
   plan:
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.2
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
       working_directory: tofu/${{ inputs.environment }}
       mode: plan
       plan_artifact_name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+      # Optional: run on self-hosted runners instead of ubuntu-latest.
+      # runs_on: self-hosted
       # Workload Identity OIDC alternative (remove OP_SERVICE_ACCOUNT_TOKEN below):
       # op_workload_id: ${{ vars.OP_WORKLOAD_ID }}
       # op_environment_id: ${{ vars.OP_ENVIRONMENT_ID }}
@@ -50,7 +52,7 @@ jobs:
   apply:
     needs: plan
     if: github.ref == 'refs/heads/main'
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.2
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
@@ -58,6 +60,7 @@ jobs:
       mode: apply
       plan_artifact_name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
       plan_sha256: ${{ needs.plan.outputs.plan_sha256 }}
+      # runs_on: self-hosted
       # op_workload_id: ${{ vars.OP_WORKLOAD_ID }}
       # op_environment_id: ${{ vars.OP_ENVIRONMENT_ID }}
     secrets:
