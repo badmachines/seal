@@ -56,6 +56,7 @@ PYTHON_FILES = (pathlib.Path(__file__).resolve(),)
 
 REQUIRED_FILES = (
     BLUEPRINT_DIR / "README.md",
+    BLUEPRINT_DIR / "RECIPE.md",
     BLUEPRINT_DIR / "architecture.md",
     BLUEPRINT_DIR / "repo" / ".sops.yaml",
     BLUEPRINT_DIR / "repo" / ".seal.toml",

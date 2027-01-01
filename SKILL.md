@@ -153,12 +153,12 @@ accidental private key material.
   exits non-zero only when `sops` is missing (broken `.sops.yaml`/`.seal.toml`
   are reported in `sops_config.ok`/`seal_config.ok` while exiting `0`).
 
-## Full Org & Infrastructure Blueprint
+## Full Org & Infrastructure Recipe
 
-Adopt `seal` across any repository, CI pipeline, or hardened Linux fleet via
-`https://github.com/badmachines/seal/tree/main/blueprint` in 4 versioned steps:
+Onboard any client repo in 5 versioned steps (`https://github.com/badmachines/seal/blob/main/blueprint/RECIPE.md`):
 
-1. `seal init --mode repo` (generates `.sops.yaml`, `.seal.toml`, `mise.toml`, PR gate)
-2. `uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0` (6-line zero-secret PR gate) & `reusable-infra-apply.yml@v0.8.0`
-3. `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"` (10-line Tailscale `ops`/`dev` SSH policy)
-4. `sudo seal init --mode broker --user dev` (Track C host broker + Track C+ `mcp-proxy`)
+1. `seal init --mode repo` (generates `.sops.yaml`, `.seal.toml`, `mise.toml`, `secrets/.gitkeep`, PR gate)
+2. `uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0` (6-line zero-secret PR gate)
+3. `uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0` (protected-env CI apply)
+4. `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"` (Tailscale ACL)
+5. `sudo /usr/local/bin/seal init --mode broker --user dev` (optional Track C host broker + `mcp-proxy`)
