@@ -1,7 +1,12 @@
 # Drop-in GitHub Actions Infrastructure Plan/Apply workflow (`seal` blueprint — Track B).
 # Replace `<PROJECT>` with your repo/project slug and configure protected GitHub
 # Environments (`<PROJECT>-staging`, `<PROJECT>-prod`) with `main`-only deployment
-# branch rules, Required Reviewers on prod, and scoped read-only `OP_SERVICE_ACCOUNT_TOKEN`.
+# branch rules, Required Reviewers on prod, and EITHER:
+#   - Scoped read-only `OP_SERVICE_ACCOUNT_TOKEN` (default below), OR
+#   - 1Password Credential Broker (Workload Identity OIDC): set
+#     `op_workload_id`, `op_environment_id`, and secret `OP_INTEGRATION_KEY`
+#     instead of `OP_SERVICE_ACCOUNT_TOKEN` (the 1Password Environment should
+#     contain only `SOPS_AGE_KEY`).
 
 name: Infra Apply
 
@@ -26,22 +31,26 @@ concurrency:
 
 jobs:
   plan:
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
       working_directory: tofu/${{ inputs.environment }}
       mode: plan
       plan_artifact_name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
+      # Workload Identity OIDC alternative (remove OP_SERVICE_ACCOUNT_TOKEN below):
+      # op_workload_id: ${{ vars.OP_WORKLOAD_ID }}
+      # op_environment_id: ${{ vars.OP_ENVIRONMENT_ID }}
     secrets:
       OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      # OP_INTEGRATION_KEY: ${{ secrets.OP_INTEGRATION_KEY }}
       # Optional: set PLAN_ENCRYPTION_PASSPHRASE in the Environment to AES-256 encrypt plan artifacts.
       # PLAN_ENCRYPTION_PASSPHRASE: ${{ secrets.PLAN_ENCRYPTION_PASSPHRASE }}
 
   apply:
     needs: plan
     if: github.ref == 'refs/heads/main'
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
@@ -49,6 +58,9 @@ jobs:
       mode: apply
       plan_artifact_name: tfplan-${{ inputs.environment }}-${{ github.run_id }}
       plan_sha256: ${{ needs.plan.outputs.plan_sha256 }}
+      # op_workload_id: ${{ vars.OP_WORKLOAD_ID }}
+      # op_environment_id: ${{ vars.OP_ENVIRONMENT_ID }}
     secrets:
       OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
+      # OP_INTEGRATION_KEY: ${{ secrets.OP_INTEGRATION_KEY }}
       # PLAN_ENCRYPTION_PASSPHRASE: ${{ secrets.PLAN_ENCRYPTION_PASSPHRASE }}

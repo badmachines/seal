@@ -4,10 +4,10 @@ on:
   workflow_call:
     inputs:
       seal_version:
-        description: Pinned badmachines/seal release tag (e.g. v0.8.0)
+        description: Pinned badmachines/seal release tag (e.g. v0.8.1)
         required: false
         type: string
-        default: v0.8.0
+        default: v0.8.1
       strict:
         description: Enable strict stray-file, symlink, and 100%-encrypted-leaf checks
         required: false

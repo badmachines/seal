@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   verify:
-    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0
+    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.1
     with:
       strict: true
       secrets_dir: secrets
@@ -80,7 +80,7 @@ reviewers** on `prod`, and scoped read-only `OP_SERVICE_ACCOUNT_TOKEN`:
 ```yaml
 jobs:
   plan:
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
@@ -93,7 +93,7 @@ jobs:
   apply:
     needs: plan
     if: github.ref == 'refs/heads/main'
-    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0
+    uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.1
     with:
       environment: <PROJECT>-${{ inputs.environment }}
       bundle: secrets/${{ inputs.environment }}/infra.sops.json
@@ -107,9 +107,15 @@ jobs:
 
 Runs `seal verify --strict` first, enforces a strict per-mode
 `tofu_extra_args` allowlist, decrypts via `seal run` with `OP_*`/`SOPS_*`/
-`AGE_*`/`SEAL_*` stripped, uses GPG-verified `op`, and verifies immutable
-`plan_sha256` on apply (optional `PLAN_ENCRYPTION_PASSPHRASE` encrypts plan
-artifacts with AES-256).
+`AGE_*`/`SEAL_*` stripped, and verifies immutable `plan_sha256` on apply
+(optional `PLAN_ENCRYPTION_PASSPHRASE` encrypts plan artifacts with AES-256).
+
+> **Optional — 1Password Credential Broker (Workload Identity OIDC):** Instead
+> of a static `OP_SERVICE_ACCOUNT_TOKEN`, create a 1Password Environment bound
+> to `repo:<ORG>/<PROJECT>:environment:<env>` containing only `SOPS_AGE_KEY`,
+> and pass `op_workload_id`, `op_environment_id`, and secret
+> `OP_INTEGRATION_KEY` (skips installing the `op` CLI in CI). See
+> [github-actions/infra-apply.yml](github-actions/infra-apply.yml).
 
 ---
 
@@ -119,7 +125,7 @@ Consume the versioned OpenTofu module directly from Git (no HCL copied):
 
 ```hcl
 module "ops_ssh" {
-  source        = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"
+  source        = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.1"
   admin_members = ["admin@example.com"]
   workbox_tags  = ["tag:staging", "tag:prod"]
 }
@@ -156,7 +162,7 @@ subcommands only. Then customize and verify:
 
 ## Upgrading Across N Clients
 
-Bump a single tag (`@v0.8.0` → `@v0.9.0`, `?ref=v0.8.0` → `?ref=v0.9.0`, and
+Bump a single tag (`@v0.8.1` → `@v0.9.0`, `?ref=v0.8.1` → `?ref=v0.9.0`, and
 `mise.toml`) via Renovate/Dependabot PRs across all client repos, and run
 `seal update` on developer laptops. See [architecture.md](architecture.md) for
 the full threat model and security rationale.

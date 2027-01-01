@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   verify:
-    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0
+    uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.1
     with:
       strict: true
       secrets_dir: secrets

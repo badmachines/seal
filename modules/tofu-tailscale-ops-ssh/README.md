@@ -16,7 +16,7 @@ Manage the entire `tailscale_acl` resource directly:
 
 ```hcl
 module "ops_ssh" {
-  source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"
+  source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.1"
 
   admin_members  = ["admin@example.com"]
   controller_tag = "tag:controller" # omit for CI-only orgs
@@ -31,7 +31,7 @@ Merge module outputs into an existing `tailscale_acl` resource:
 
 ```hcl
 module "ops_ssh" {
-  source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"
+  source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.1"
 
   admin_members = ["admin@example.com"]
   workbox_tags  = ["tag:workbox"]
