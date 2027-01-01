@@ -162,12 +162,13 @@ mkdir -p ~/.agents/skills/seal && seal --skill > ~/.agents/skills/seal/SKILL.md
 
 ## Org & Infrastructure Adoption Blueprint
 
-Point any coding agent or platform engineer at [`blueprint/`](https://github.com/badmachines/seal/tree/main/blueprint) to roll out the complete hardened SOPS + `age` + 1Password + `seal` setup across any number of repositories or organizations with zero copy-paste boilerplate:
+Follow the standalone [**5-Step N-Client Recipe**](blueprint/RECIPE.md) (or point any coding agent at [`blueprint/`](https://github.com/badmachines/seal/tree/main/blueprint)) to roll out the hardened SOPS + `age` + 1Password + `seal` setup across any number of client repositories with zero copy-paste boilerplate:
 
-1. **Repo bootstrap (Track A):** `seal init --mode repo` generates `.sops.yaml`, `.seal.toml`, `mise.toml`, `.github/workflows/sops-verify.yml`, and `secrets/.gitkeep`, verified by built-in `seal verify --strict`.
-2. **Reusable GitHub Actions CI (Track B):** 6-line PR gate (`uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0`, zero secrets) and protected-Environment OpenTofu plan/apply (`reusable-infra-apply.yml@v0.8.0`, immutable `plan_sha256` + optional AES-256 plan encryption).
-3. **Versioned Tailscale SSH ACL module (Track C):** 10-line OpenTofu caller sourcing `git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0` (supports persistent controllers and CI-only orgs, standalone or composition mode).
-4. **Hardened Linux hosts, `seal broker` & Track C+ `mcp-proxy`:** 1-command `sudo seal init --mode broker --user dev`, `/etc/seal/broker.toml` (`schema_version = 1`), 4-stage zero-lockout `ops` vs `dev` cutover runbook, and local credential-injecting Streamable HTTP `mcp-proxy` units (Caddy + `mcp-grafana`).
+1. **Bootstrap the repo (Track A):** `seal init --mode repo` generates `.sops.yaml`, `.seal.toml`, `mise.toml`, `secrets/.gitkeep`, and `.github/workflows/sops-verify.yml` (verified by built-in `seal verify --strict`).
+2. **PR secret gate (Track B):** 6-line caller using `badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0` (zero secrets, strict verification + full-history `gitleaks`).
+3. **Protected CI infra apply (Track B):** `badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0` (protected Environment, immutable `plan_sha256`, optional AES-256 plan encryption).
+4. **Tailscale `ops`/`dev` SSH ACL (Track C):** 10-line OpenTofu module sourcing `git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0` (CI-only or persistent controller, standalone or composition mode).
+5. **Hardened Linux host broker & `mcp-proxy` (optional Track C):** `sudo /usr/local/bin/seal init --mode broker --user dev`, `/etc/seal/broker.toml` (`schema_version = 1`), 4-stage zero-lockout `ops` vs `dev` cutover runbook, and local credential-injecting Streamable HTTP `mcp-proxy` units (Caddy + `mcp-grafana`).
 
 ## Development
 

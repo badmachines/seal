@@ -15,14 +15,15 @@ tracks you need:
 | **Track A + B** | Repo + GitHub Actions CI (6-line `reusable-verify.yml@v0.8.0` PR gate + `reusable-infra-apply.yml@v0.8.0` protected-Environment apply with immutable plan SHA) | No |
 | **Track A + B + C** | Repo + CI + Hardened Linux hosts / agent workboxes + Tailscale SSH (`modules/tofu-tailscale-ops-ssh?ref=v0.8.0`, `ops` vs `dev` cutover, `sudo seal init --mode broker --user dev`, and Track C+ local credential-injecting `mcp-proxy`) | Yes |
 
-### 4-Step N-Client Workflow (Zero Copy-Paste)
+### 5-Step N-Client Recipe (Zero Copy-Paste)
 
-Roll out any new repository or client organization with versioned primitives pinned to a release tag:
+See the standalone quickstart [**RECIPE.md**](RECIPE.md) for copy-paste snippets across any number of client repositories:
 
-1. **Bootstrap the repo in one command:** `seal init --mode repo`
+1. **Bootstrap the repo (1 command):** `seal init --mode repo`
 2. **Enable the zero-secret PR gate (6 lines):** `uses: badmachines/seal/.github/workflows/reusable-verify.yml@v0.8.0`
-3. **Adopt Tailscale `ops`/`dev` SSH policy (10 lines):** `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"`
-4. **Bootstrap hardened Linux hosts in one command:** `sudo seal init --mode broker --user dev`
+3. **Wire protected CI infra apply:** `uses: badmachines/seal/.github/workflows/reusable-infra-apply.yml@v0.8.0`
+4. **Adopt Tailscale `ops`/`dev` SSH policy (10 lines):** `source = "git::https://github.com/badmachines/seal.git//modules/tofu-tailscale-ops-ssh?ref=v0.8.0"`
+5. **Bootstrap hardened Linux hosts (optional, 1 command):** `sudo /usr/local/bin/seal init --mode broker --user dev`
 
 Read [architecture.md](architecture.md) for the full threat model, key
 hierarchy rationale, Secure Enclave (`age1tag1...`) details, and broker design.
